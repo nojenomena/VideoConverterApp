@@ -13,6 +13,7 @@ from .converter import (
     convert_link,
     convert_playlist,
 )
+from .preview import UNAVAILABLE
 from .ytdlp_info import OUTDATED_HINT
 
 
@@ -166,6 +167,12 @@ class QueueItem:
     url: str
     whole_playlist: bool = False   # only used when the link is a video inside a playlist
     mark: str = ""                 # "" before a run, then "done" or "failed"
+    # Preview (display only; Convert looks the link up again):
+    # "" = not asked for, then "loading" -> "ready" or "failed"
+    preview_state: str = field(default="", compare=False)
+    title: str = field(default="", compare=False)
+    detail: str = field(default="", compare=False)
+    image: object = field(default=None, compare=False, repr=False)   # the window's picture
 
     @property
     def can_be_whole(self) -> bool:
@@ -210,6 +217,52 @@ class LinkQueue:
     def remove(self, index: int) -> None:
         if 0 <= index < len(self.items):
             del self.items[index]
+
+    def take_new_for_preview(self) -> List[QueueItem]:
+        """Links that haven't been looked up yet; they're marked "loading" so each is asked once."""
+        new = [item for item in self.items if not item.preview_state]
+        for item in new:
+            item.preview_state = "loading"
+        return new
+
+    def apply_preview(self, result, make_image: Callable = lambda image: image) -> Optional[QueueItem]:
+        """Store a finished lookup on its row. result.key is the QueueItem itself (rows can be
+        removed while it loads, so an index would point at the wrong row).
+        Returns the item, or None if it was removed meanwhile.
+        make_image turns the Pillow picture into what the window shows (only called if there is one)."""
+        item = next((it for it in self.items if it is result.key), None)
+        if item is None:
+            return None
+        if result.preview is None:
+            item.preview_state = "failed"
+            item.title, item.detail, item.image = "", "", None
+            return item
+        item.preview_state = "ready"
+        item.title = result.preview.title
+        item.detail = result.preview.detail
+        item.image = make_image(result.image) if result.image is not None else None
+        return item
+
+
+LOADING = "Loading preview..."
+
+
+def previews_enabled(cfg: dict) -> bool:
+    return bool(cfg.get("queue_previews", True))
+
+
+def shorten(text: str, max_len: int) -> str:
+    """Cut a long title at the end: 'A very long ti...'."""
+    text = " ".join((text or "").split())     # titles can contain newlines or double spaces
+    return text if len(text) <= max_len else text[: max_len - 3].rstrip() + "..."
+
+
+def row_text(item: QueueItem, max_len: int = 48) -> Tuple[str, str]:
+    """(main line, grey line under it) for a queue row."""
+    if item.preview_state == "ready":
+        return shorten(item.title, max_len) or short_link(item.url, max_len), item.detail
+    under = {"loading": LOADING, "failed": UNAVAILABLE}.get(item.preview_state, "")
+    return short_link(item.url, max_len), under
 
 
 def short_link(url: str, max_len: int = 60) -> str:

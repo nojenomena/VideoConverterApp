@@ -9,6 +9,7 @@ import customtkinter as ctk
 from .config import ConfigError, load_config
 from .converter import Progress
 from .paths import icon_path
+from .preview import THUMB_SIZE, PreviewLoader
 from .ytdlp_info import max_age_days, version_line, ytdlp_version
 from .gui_logic import (
     LinkQueue,
@@ -17,10 +18,11 @@ from .gui_logic import (
     format_labels,
     label_for,
     output_folder,
+    previews_enabled,
     quality_choices,
     queue_summary,
+    row_text,
     run_queue,
-    short_link,
 )
 
 POLL_MS = 100                      # how often the window checks for progress messages
@@ -31,6 +33,8 @@ CANCEL_COLORS = ("#c0392b", "#962d22")   # Cancel button: normal, hover
 VERSION_COLOR = ("gray45", "gray60")     # small yt-dlp line at the bottom
 OLD_COLOR = ("#b36b00", "#f0ad4e")       # ...when yt-dlp is getting old
 HINT_COLOR = ("gray45", "gray60")        # "queue is empty" text
+DETAIL_COLOR = ("gray45", "gray60")      # grey line under a queue title
+THUMB_PLACEHOLDER = ("gray72", "gray30") # grey box while a thumbnail loads (or has none)
 MARKS = {"done": ("\u2713", SUCCESS), "failed": ("\u2717", ERROR), "": ("", NORMAL)}
 STATUS_COLORS = {"success": SUCCESS, "error": ERROR, "normal": NORMAL}
 
@@ -48,14 +52,19 @@ class App(ctk.CTk):
         self.kind = None               # "audio" or "video" for the current run
         self.queue = LinkQueue()
         self.queue_controls = []       # checkboxes and remove buttons, locked while running
+        self.row_widgets = {}          # id(QueueItem) -> (thumbnail label, title label, detail label)
+        self.previews = previews_enabled(cfg)
+        self.loader = PreviewLoader(lambda result: self.events.put(("preview", result))) \
+            if self.previews else None
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.title(cfg.get("app_name", "Video Converter By Noje"))
         icon = icon_path()
         if icon:
             # CustomTkinter sets its own icon shortly after start, so set ours just after that.
             self.after(250, lambda: self.iconbitmap(str(icon)))
-        self.geometry("600x560")
-        self.minsize(520, 560)
+        self.geometry("620x700")
+        self.minsize(540, 680)
         self.grid_columnconfigure(1, weight=1)
 
         pad = {"padx": 12, "pady": 6}
@@ -72,15 +81,15 @@ class App(ctk.CTk):
         self.add_btn = ctk.CTkButton(buttons, text="Add", width=64, command=self.add_from_entry)
         self.add_btn.pack(side="left")
 
-        # Row 1: the queue (one row per link: mark, link, "whole playlist" when it applies, remove)
-        self.queue_frame = ctk.CTkScrollableFrame(self, height=110, label_text="Queue")
+        # Row 1: the queue (one row per link: mark, thumbnail, title, "whole playlist" when it applies, remove)
+        self.queue_frame = ctk.CTkScrollableFrame(self, height=250, label_text="Queue")
         # CustomTkinter quirk: the scrollbar is 200 px tall by default and the box can't be
         # shorter than it, so `height` above would be ignored. Let the scrollbar shrink.
         scrollbar = getattr(self.queue_frame, "_scrollbar", None)
         if scrollbar is not None:
             scrollbar.configure(height=0)
         self.queue_frame.grid(row=1, column=0, columnspan=3, sticky="ew", padx=12, pady=(0, 6))
-        self.queue_frame.grid_columnconfigure(1, weight=1)
+        self.queue_frame.grid_columnconfigure(2, weight=1)
 
         # Row 2: format
         ctk.CTkLabel(self, text="Format").grid(row=2, column=0, sticky="w", **pad)
@@ -145,6 +154,7 @@ class App(ctk.CTk):
             text = ""  # clipboard empty or not text
         added, note = self.queue.add_lines(text)
         self.render_queue()
+        self.start_previews()
         if note:
             self.set_status(note, ERROR if added == 0 else NORMAL)
         else:
@@ -157,6 +167,7 @@ class App(ctk.CTk):
         if added:
             self.url_entry.delete(0, "end")
             self.render_queue()
+            self.start_previews()
             self.set_status("Added to the queue.")
         else:
             self.set_status(note, ERROR)
@@ -169,31 +180,76 @@ class App(ctk.CTk):
     def set_whole_playlist(self, index: int, var):
         self.queue.items[index].whole_playlist = bool(var.get())
 
+    def start_previews(self):
+        """Look up every link that hasn't been looked up yet (in the background)."""
+        if self.loader is None:
+            return
+        for item in self.queue.take_new_for_preview():
+            self.loader.request(item, item.url)
+            self.update_row(item)          # shows "Loading preview..."
+
+    def show_preview(self, result):
+        """Main thread: a lookup finished. Update just that row (it may have been removed)."""
+        item = self.queue.apply_preview(
+            result, make_image=lambda img: ctk.CTkImage(light_image=img, dark_image=img, size=THUMB_SIZE))
+        if item is not None:
+            self.update_row(item)
+
+    def update_row(self, item):
+        widgets = self.row_widgets.get(id(item))
+        if widgets is None:
+            return
+        thumb, title_label, detail_label = widgets
+        title, detail = row_text(item)
+        title_label.configure(text=title)
+        detail_label.configure(text=detail)
+        if detail:
+            detail_label.pack(anchor="w")
+        else:
+            detail_label.pack_forget()
+        if thumb is not None and item.image is not None:
+            thumb.configure(image=item.image, fg_color="transparent")
+
     def render_queue(self):
-        """Redraw the queue list from self.queue."""
+        """Redraw the queue list from self.queue.
+        Each row: mark | thumbnail | title + grey line | Whole playlist | remove."""
         for child in self.queue_frame.winfo_children():
             child.destroy()
         self.queue_controls = []
+        self.row_widgets = {}
         if not self.queue.items:
             ctk.CTkLabel(self.queue_frame, text="Empty. Paste a link, or type one and press Add.",
-                         text_color=HINT_COLOR).grid(row=0, column=0, columnspan=4, sticky="w", padx=6)
+                         text_color=HINT_COLOR).grid(row=0, column=0, columnspan=5, sticky="w", padx=6)
             return
+        small = ctk.CTkFont(size=11)
         for i, item in enumerate(self.queue.items):
             symbol, color = MARKS[item.mark]
             ctk.CTkLabel(self.queue_frame, text=symbol, width=16, text_color=color).grid(
                 row=i, column=0, padx=(4, 2))
-            ctk.CTkLabel(self.queue_frame, text=short_link(item.url, 48), anchor="w").grid(
-                row=i, column=1, sticky="ew", padx=2)
+            thumb = None
+            if self.previews:
+                # grey box of the final size, so rows don't jump when the picture arrives
+                thumb = ctk.CTkLabel(self.queue_frame, text="", width=THUMB_SIZE[0], height=THUMB_SIZE[1],
+                                     fg_color=THUMB_PLACEHOLDER, corner_radius=0)
+                thumb.grid(row=i, column=1, padx=2, pady=3)
+            text_box = ctk.CTkFrame(self.queue_frame, fg_color="transparent")
+            text_box.grid(row=i, column=2, sticky="ew", padx=(6, 2))
+            title_label = ctk.CTkLabel(text_box, text="", anchor="w", justify="left", height=20)
+            title_label.pack(anchor="w")
+            detail_label = ctk.CTkLabel(text_box, text="", anchor="w", justify="left", height=16,
+                                        font=small, text_color=DETAIL_COLOR)
+            self.row_widgets[id(item)] = (thumb, title_label, detail_label)
+            self.update_row(item)
             if item.can_be_whole:
                 var = ctk.BooleanVar(value=item.whole_playlist)
                 check = ctk.CTkCheckBox(self.queue_frame, text="Whole playlist", variable=var, width=20,
                                         command=lambda i=i, var=var: self.set_whole_playlist(i, var))
-                check.grid(row=i, column=2, padx=4)
+                check.grid(row=i, column=3, padx=4)
                 self.queue_controls.append(check)
             remove = ctk.CTkButton(self.queue_frame, text="\u2715", width=28, height=24,
                                    fg_color="transparent", text_color=NORMAL, hover_color=("gray80", "gray30"),
                                    command=lambda i=i: self.remove_link(i))
-            remove.grid(row=i, column=3, padx=(2, 4), pady=1)
+            remove.grid(row=i, column=4, padx=(2, 4), pady=1)
             self.queue_controls.append(remove)
         if self.running:
             for widget in self.queue_controls:
@@ -215,6 +271,12 @@ class App(ctk.CTk):
     def open_folder(self):
         if self.last_folder and hasattr(os, "startfile"):  # os.startfile is Windows-only
             os.startfile(self.last_folder)
+
+    def on_close(self):
+        """Stop looking links up (lookups already running just finish in the background)."""
+        if self.loader is not None:
+            self.loader.shutdown()
+        self.destroy()
 
     def set_status(self, text: str, color=NORMAL):
         self.status.configure(text=text, text_color=color)
@@ -317,6 +379,9 @@ class App(ctk.CTk):
             return
 
         kind, payload = event
+        if kind == "preview":                # not part of a run: never touches the bar or status
+            self.show_preview(payload)
+            return
         if kind == "link_start":
             self.tracker.start_link(payload)
             self.show_bar(self.tracker.value, moving=True)   # moving while we look at this link

@@ -376,3 +376,87 @@ def test_open_folder_goes_where_everything_landed():
         LinkOutcome("l", playlist=PlaylistResult(folder=Path("out/List"), total=1, saved=[Path("x.mp3")]))])
     assert output_folder(two_places, "default") == "default"
     assert output_folder(QueueResult(total=1, outcomes=[LinkOutcome("a", error="x")]), "default") is None
+
+
+# ---------- previews in the queue (1o) ----------
+
+from ytconv.gui_logic import LOADING, previews_enabled, row_text, shorten
+from ytconv.preview import UNAVAILABLE, Preview, PreviewResult
+
+
+def test_new_links_are_looked_up_once():
+    q = LinkQueue()
+    q.add("https://youtu.be/a")
+    q.add("https://youtu.be/b")
+    first = q.take_new_for_preview()
+    assert [it.url for it in first] == ["https://youtu.be/a", "https://youtu.be/b"]
+    assert all(it.preview_state == "loading" for it in first)
+    q.add("https://youtu.be/c")
+    assert [it.url for it in q.take_new_for_preview()] == ["https://youtu.be/c"]
+    assert q.take_new_for_preview() == []
+
+
+def test_preview_lands_on_its_own_row_even_after_a_removal():
+    q = LinkQueue()
+    for u in ("https://youtu.be/a", "https://youtu.be/b"):
+        q.add(u)
+    a, b = q.take_new_for_preview()
+    q.remove(0)                                       # b is now at index 0
+    result = PreviewResult(b, Preview("Song B", "Chan \u00b7 3:45", None), image="PIC")
+    assert q.apply_preview(result, make_image=lambda img: "ctk:" + img) is b
+    assert (b.preview_state, b.title, b.detail, b.image) == ("ready", "Song B", "Chan \u00b7 3:45", "ctk:PIC")
+    # the removed row's result is ignored
+    assert q.apply_preview(PreviewResult(a, Preview("Song A", "", None))) is None
+    assert a.preview_state == "loading"
+
+
+def test_preview_without_picture_keeps_the_title():
+    q = LinkQueue()
+    q.add("https://youtu.be/a")
+    (a,) = q.take_new_for_preview()
+    called = []
+    q.apply_preview(PreviewResult(a, Preview("Song", "Chan", "http://x/t.jpg"), image=None),
+                    make_image=lambda img: called.append(img))
+    assert a.preview_state == "ready" and a.title == "Song" and a.image is None
+    assert called == []                               # no picture -> nothing to convert
+
+
+def test_failed_preview():
+    q = LinkQueue()
+    q.add("https://youtu.be/a")
+    (a,) = q.take_new_for_preview()
+    q.apply_preview(PreviewResult(a, None, None, UNAVAILABLE))
+    assert a.preview_state == "failed"
+    assert row_text(a) == ("youtu.be/a", UNAVAILABLE)
+
+
+def test_same_link_twice_is_still_ignored_with_previews():
+    q = LinkQueue()
+    q.add("https://youtu.be/a")
+    q.take_new_for_preview()
+    q.items[0].title = "Song"
+    assert q.add("https://youtu.be/a")[0] is False
+
+
+def test_row_text_for_each_state():
+    item = QueueItem("https://www.youtube.com/watch?v=abc")
+    assert row_text(item) == ("youtube.com/watch?v=abc", "")              # previews off
+    item.preview_state = "loading"
+    assert row_text(item) == ("youtube.com/watch?v=abc", LOADING)
+    item.preview_state, item.title, item.detail = "ready", "My Song", "Chan \u00b7 3:45"
+    assert row_text(item) == ("My Song", "Chan \u00b7 3:45")
+    item.title = ""                                                       # no title -> the link
+    assert row_text(item)[0] == "youtube.com/watch?v=abc"
+
+
+def test_long_titles_are_cut():
+    assert shorten("Short", 10) == "Short"
+    assert shorten("A title that is far too long", 12) == "A title t..."
+    assert len(shorten("x" * 100, 48)) == 48
+    assert shorten("Two\nlines   here", 40) == "Two lines here"
+
+
+def test_previews_switch():
+    assert previews_enabled({}) is True
+    assert previews_enabled({"queue_previews": False}) is False
+    assert previews_enabled(CFG) is True
