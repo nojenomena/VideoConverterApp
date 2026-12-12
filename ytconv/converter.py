@@ -6,7 +6,7 @@ on_progress callback to update its progress bar.
 import threading
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable, List, Optional, Set, Tuple
+from typing import Callable, List, Optional, Set, Tuple, Union
 
 from .config import load_config
 from .ffmpeg_locator import FFmpegNotFoundError, find_ffmpeg_dir
@@ -282,6 +282,37 @@ def convert(url: str, fmt_id: str, quality: str, output_dir,
     Raises ConversionError with a user-friendly message on any expected failure,
     or ConversionCancelled if `cancel_event` is set while it works.
     """
+    return _convert(url, fmt_id, quality, output_dir, on_progress, cfg, ffmpeg_dir, ydl_class,
+                    deno_path, cancel_event, album=album, name_suffix=name_suffix)
+
+
+def convert_link(url: str, fmt_id: str, quality: str, output_dir,
+                 on_progress: Optional[ProgressCallback] = None,
+                 cfg: Optional[dict] = None, ffmpeg_dir: Optional[Path] = None,
+                 ydl_class=None, deno_path=AUTO,
+                 cancel_event: Optional[threading.Event] = None,
+                 whole_playlist: bool = False) -> Union[Path, "PlaylistInfo"]:
+    """What the window calls for a pasted link. yt-dlp looks at the link once:
+    a single video is downloaded straight from that look (no second lookup) and its
+    file path is returned; a playlist comes back as PlaylistInfo for convert_playlist()."""
+    return _convert(url, fmt_id, quality, output_dir, on_progress, cfg, ffmpeg_dir, ydl_class,
+                    deno_path, cancel_event, look_first=True, whole_playlist=whole_playlist)
+
+
+def _download_found(ydl, url: str, found: dict, extra: dict) -> dict:
+    """Download a video from the info yt-dlp already looked up. If that info can't be
+    reused for some unexpected reason, fall back to the normal way (look up again)."""
+    from yt_dlp.utils import DownloadError
+    try:
+        return ydl.process_ie_result(found, download=True, **extra)
+    except (ConversionCancelled, DownloadError):
+        raise   # a real Cancel or a real error (private video...): no point trying again
+    except Exception:
+        return ydl.extract_info(url, download=True, **extra)
+
+
+def _convert(url, fmt_id, quality, output_dir, on_progress, cfg, ffmpeg_dir, ydl_class, deno_path,
+             cancel_event, album=None, name_suffix="", look_first=False, whole_playlist=False):
     url = (url or "").strip()
     if not url:
         raise ConversionError("Paste a video link first.")
@@ -303,13 +334,24 @@ def convert(url: str, fmt_id: str, quality: str, output_dir,
     emit, progress_hook, pp_hook = _make_hooks(on_progress, cancel_event, downloaded, produced)
     opts = build_ydl_options(fmt_id, quality, cfg, output_dir, ffmpeg_dir, progress_hook, pp_hook,
                              deno_path=deno_path, name_suffix=name_suffix)
+    if look_first:
+        opts["noplaylist"] = not whole_playlist   # watch?v=X&list=Y: one video unless asked for all
+    # extra_info only fills in what's missing, so a real album from YouTube Music wins
+    extra = {"extra_info": {"album": album}} if album else {}
 
-    emit(Progress("downloading", 0.0, "Starting..."))
     try:
         with ydl_class(opts) as ydl:
-            # extra_info only fills in what's missing, so a real album from YouTube Music wins
-            extra = {"extra_info": {"album": album}} if album else {}
-            info = ydl.extract_info(url, download=True, **extra)
+            if look_first:
+                found = _follow_redirects(ydl, url, ydl.extract_info(url, download=False, process=False))
+                if (found or {}).get("_type") in ("playlist", "multi_video"):
+                    return _playlist_from(found)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ConversionCancelled()
+                emit(Progress("downloading", 0.0, "Starting..."))
+                info = _download_found(ydl, url, found, extra)
+            else:
+                emit(Progress("downloading", 0.0, "Starting..."))
+                info = ydl.extract_info(url, download=True, **extra)
             final = _final_path(info, ydl, fmt_id)
     except ConversionCancelled:
         cleanup_partial_files(downloaded, produced, fmt_id, keep=already_there)
@@ -372,23 +414,31 @@ def list_playlist(url: str, ydl_class=None, deno_path=AUTO, whole_playlist: bool
     try:
         with ydl_class(opts) as ydl:
             # process=False: just read the list, don't look up every video in it
-            info = ydl.extract_info(url, download=False, process=False)
-            # yt-dlp often answers "look at this other link instead" (e.g. watch?v=X&list=Y
-            # -> playlist?list=Y). Follow that, or a playlist would look like one video.
-            seen = {url}
-            for _ in range(MAX_REDIRECTS):
-                target = (info or {}).get("url")
-                if (info or {}).get("_type") not in ("url", "url_transparent") or not target or target in seen:
-                    break
-                seen.add(target)
-                info = ydl.extract_info(target, download=False, process=False)
+            info = _follow_redirects(ydl, url, ydl.extract_info(url, download=False, process=False))
     except DownloadError as e:
         raise ConversionError(friendly_error(str(e)), outdated=looks_outdated(str(e)))
 
     info = info or {}
     if info.get("_type") not in ("playlist", "multi_video"):
         return PlaylistInfo(info.get("title") or "", [PlaylistItem(url, info.get("title") or url)], False)
+    return _playlist_from(info)
 
+
+def _follow_redirects(ydl, url: str, info: Optional[dict]) -> Optional[dict]:
+    """yt-dlp often answers "look at this other link instead" (e.g. watch?v=X&list=Y
+    -> playlist?list=Y). Follow that, or a playlist would look like one video."""
+    seen = {url}
+    for _ in range(MAX_REDIRECTS):
+        target = (info or {}).get("url")
+        if (info or {}).get("_type") not in ("url", "url_transparent") or not target or target in seen:
+            break
+        seen.add(target)
+        info = ydl.extract_info(target, download=False, process=False)
+    return info
+
+
+def _playlist_from(info: dict) -> PlaylistInfo:
+    """The videos of a playlist answer from yt-dlp."""
     items = []
     seen = set()
     for entry in info.get("entries") or []:

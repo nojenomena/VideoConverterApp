@@ -11,10 +11,10 @@ from .config import ConfigError, load_config
 from .converter import (
     ConversionCancelled,
     ConversionError,
+    PlaylistInfo,
     Progress,
-    convert,
+    convert_link,
     convert_playlist,
-    list_playlist,
 )
 from .paths import icon_path
 from .ytdlp_info import max_age_days, version_line, ytdlp_version
@@ -242,14 +242,15 @@ class App(ctk.CTk):
     def worker(self, url, fmt_id, quality, folder, cancel_event, whole_playlist=False):
         """Background thread: never touch widgets here, only put messages on the queue."""
         try:
-            playlist = list_playlist(url, whole_playlist=whole_playlist)
-            if cancel_event.is_set():
-                raise ConversionCancelled()
-            if not playlist.is_playlist:
-                path = convert(url, fmt_id, quality, folder, on_progress=self.events.put, cfg=self.cfg,
-                               cancel_event=cancel_event)
-                self.events.put(("ok", path))
+            # One look at the link: a single video downloads straight away, a playlist comes back.
+            found = convert_link(url, fmt_id, quality, folder, on_progress=self.events.put, cfg=self.cfg,
+                                 cancel_event=cancel_event, whole_playlist=whole_playlist)
+            if not isinstance(found, PlaylistInfo):
+                self.events.put(("ok", found))
             else:
+                if cancel_event.is_set():
+                    raise ConversionCancelled()
+                playlist = found
                 self.events.put(("batch_start", len(playlist.items)))
                 result = convert_playlist(playlist, fmt_id, quality, folder, on_progress=self.events.put,
                                           cfg=self.cfg, cancel_event=cancel_event)

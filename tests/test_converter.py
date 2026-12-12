@@ -656,3 +656,122 @@ def test_same_video_twice_in_a_playlist_is_listed_once():
     ]}
     info = list_playlist("https://youtube.com/playlist?list=PL1", ydl_class=ListYDL, deno_path=None)
     assert [i.url for i in info.items] == ["https://youtu.be/A", "https://youtu.be/B"]
+
+
+
+# ---------- One look at the link (convert_link) ----------
+
+from ytconv.converter import convert_link
+
+
+class LookYDL(FakeYDL):
+    """Records how yt-dlp is used: the look-up (process=False), then the download."""
+    calls = []
+    answer = None            # what the look-up returns
+    process_error = None     # make reusing the look-up fail
+
+    def extract_info(self, url, download=True, process=True, extra_info=None):
+        LookYDL.calls.append(("lookup" if not process else "download", url))
+        if not process:
+            if FakeYDL.error:
+                raise DownloadError(FakeYDL.error)
+            return LookYDL.answer
+        return self._download()
+
+    def process_ie_result(self, info, download=True, extra_info=None):
+        LookYDL.calls.append(("reuse", info.get("id")))
+        if LookYDL.process_error:
+            raise LookYDL.process_error
+        return self._download()
+
+    def _download(self):
+        out = Path(self.opts["outtmpl"]).parent / "My Song.mp3"
+        for hook in self.opts["progress_hooks"]:
+            hook({"status": "downloading", "filename": str(out), "downloaded_bytes": 1, "total_bytes": 2})
+            hook({"status": "downloading", "filename": str(out), "downloaded_bytes": 2, "total_bytes": 2})
+        out.write_text("music")
+        return {"requested_downloads": [{"filepath": str(out)}]}
+
+
+@pytest.fixture
+def look():
+    LookYDL.calls, LookYDL.process_error = [], None
+    LookYDL.answer = {"id": "abc", "title": "My Song"}
+    return LookYDL
+
+
+def link(tmp_path, url="https://youtu.be/abc", **kw):
+    args = dict(fmt_id="mp3", quality="192k", output_dir=tmp_path / "out", cfg=CFG,
+                ffmpeg_dir=FFMPEG, ydl_class=LookYDL, deno_path=None)
+    args.update(kw)
+    return convert_link(url, **args)
+
+
+def test_single_video_is_looked_up_only_once(tmp_path, look):
+    events = []
+    result = link(tmp_path, on_progress=events.append)
+    assert result == tmp_path / "out" / "My Song.mp3"
+    assert [c[0] for c in look.calls] == ["lookup", "reuse"]       # no second look-up
+    assert events[0].message == "Starting..." and events[-1].stage == "done"
+
+
+def test_playlist_comes_back_without_downloading(tmp_path, look):
+    look.answer = {"_type": "playlist", "title": "Road Trip", "entries": [
+        {"_type": "url", "url": "https://youtu.be/a", "title": "A"}]}
+    events = []
+    result = link(tmp_path, on_progress=events.append)
+    assert isinstance(result, PlaylistInfo) and result.title == "Road Trip"
+    assert [c[0] for c in look.calls] == ["lookup"] and events == []
+
+
+def test_whole_playlist_switch_reaches_ytdlp(tmp_path, look):
+    link(tmp_path)
+    assert FakeYDL.last_opts["noplaylist"] is True
+    link(tmp_path, whole_playlist=True)
+    assert FakeYDL.last_opts["noplaylist"] is False
+
+
+def test_redirect_to_a_playlist_is_followed(tmp_path, look):
+    answers = {"https://youtu.be/abc?list=PL1": {"_type": "url", "url": "https://youtube.com/playlist?list=PL1"},
+               "https://youtube.com/playlist?list=PL1": {"_type": "playlist", "title": "PL", "entries": [
+                   {"_type": "url", "url": "https://youtu.be/a"}]}}
+
+    class Redirecting(LookYDL):
+        def extract_info(self, url, download=True, process=True, extra_info=None):
+            LookYDL.calls.append(("lookup", url))
+            return answers[url]
+
+    result = link(tmp_path, url="https://youtu.be/abc?list=PL1", ydl_class=Redirecting, whole_playlist=True)
+    assert isinstance(result, PlaylistInfo) and result.title == "PL"
+
+
+def test_falls_back_to_a_normal_download_if_reuse_breaks(tmp_path, look):
+    look.process_error = KeyError("formats")
+    result = link(tmp_path)
+    assert result.name == "My Song.mp3"
+    assert [c[0] for c in look.calls] == ["lookup", "reuse", "download"]
+
+
+def test_real_errors_are_not_retried(tmp_path, look):
+    look.process_error = DownloadError("ERROR: [youtube] abc: Private video. Sign in")
+    with pytest.raises(ConversionError, match="private"):
+        link(tmp_path)
+    assert [c[0] for c in look.calls] == ["lookup", "reuse"]
+
+
+def test_lookup_errors_are_friendly(tmp_path, look):
+    FakeYDL.error = "ERROR: Unsupported URL: https://example.com"
+    with pytest.raises(ConversionError, match="isn't supported"):
+        link(tmp_path)
+
+
+def test_cancel_while_reusing_cleans_up(tmp_path, look):
+    event = threading.Event()
+
+    def cancel_at_half(p):
+        if p.percent == 50.0:
+            event.set()
+
+    with pytest.raises(ConversionCancelled):
+        link(tmp_path, cancel_event=event, on_progress=cancel_at_half)
+    assert list((tmp_path / "out").iterdir()) == []
