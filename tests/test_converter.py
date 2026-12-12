@@ -173,6 +173,7 @@ def test_missing_ffmpeg_becomes_conversion_error(tmp_path, monkeypatch):
     ("ERROR: [youtube] x: Video unavailable", "unavailable"),
     ("ERROR: Unable to download webpage: <urlopen error [Errno 11001] getaddrinfo failed>", "internet"),
     ("ERROR: [youtube] x: Requested format is not available", "lower one"),
+    ("ERROR: [generic] x: Unable to download webpage: HTTP Error 404: File not found", "wasn't found"),
     ("ERROR: something new", "Something went wrong: something new"),
 ])
 def test_friendly_error(raw, expected):
@@ -265,3 +266,189 @@ def test_cleanup_removes_part_ytdl_and_converted_output(tmp_path):
     (tmp_path / "Unrelated.mp3").write_text("keep")
     cleanup_partial_files({str(base)}, set(), "mkv")
     assert sorted(p.name for p in tmp_path.iterdir()) == ["Unrelated.mp3"]
+
+
+# ---------- Playlists ----------
+
+from ytconv.converter import (
+    PlaylistInfo,
+    PlaylistItem,
+    convert_playlist,
+    list_playlist,
+    playlist_folder_name,
+)
+
+
+class ListYDL(FakeYDL):
+    """Answers the 'what is in this link?' question without downloading."""
+    info = None
+
+    def extract_info(self, url, download=True, process=True):
+        assert download is False and process is False
+        if FakeYDL.error:
+            raise DownloadError(FakeYDL.error)
+        return ListYDL.info
+
+
+def test_list_playlist_reads_entries_and_skips_unreachable_ones():
+    ListYDL.info = {"_type": "playlist", "title": "Road Trip", "entries": iter([
+        {"_type": "url", "url": "https://youtu.be/a", "title": "A"},
+        None,                                   # yt-dlp can give None for a broken entry
+        {"_type": "url", "id": "x"},            # no link at all
+        {"_type": "url", "webpage_url": "https://youtu.be/b"},
+    ])}
+    info = list_playlist("https://youtube.com/playlist?list=PL1", ydl_class=ListYDL, deno_path=None)
+    assert info.is_playlist and info.title == "Road Trip"
+    assert info.items == [PlaylistItem("https://youtu.be/a", "A"),
+                          PlaylistItem("https://youtu.be/b", "https://youtu.be/b")]
+    assert FakeYDL.last_opts["noplaylist"] is True
+
+
+def test_list_single_video_is_not_a_playlist():
+    ListYDL.info = {"title": "Just One", "id": "abc"}
+    info = list_playlist(" https://youtu.be/abc ", ydl_class=ListYDL, deno_path=None)
+    assert not info.is_playlist
+    assert info.items == [PlaylistItem("https://youtu.be/abc", "Just One")]
+
+
+def test_list_empty_playlist_is_an_error():
+    ListYDL.info = {"_type": "playlist", "title": "Empty", "entries": []}
+    with pytest.raises(ConversionError, match="empty"):
+        list_playlist("https://youtube.com/playlist?list=PL0", ydl_class=ListYDL, deno_path=None)
+
+
+def test_list_errors_are_friendly():
+    FakeYDL.error = "ERROR: [youtube:tab] PL9: The playlist does not exist."
+    with pytest.raises(ConversionError, match="doesn't exist"):
+        list_playlist("https://youtube.com/playlist?list=PL9", ydl_class=ListYDL, deno_path=None)
+
+
+def test_list_passes_deno():
+    ListYDL.info = {"title": "x"}
+    deno = Path("C:/app/deno/deno.exe")
+    list_playlist("https://youtu.be/x", ydl_class=ListYDL, deno_path=deno)
+    assert FakeYDL.last_opts["js_runtimes"] == {"deno": {"path": str(deno)}}
+
+
+def test_folder_name_is_windows_safe():
+    assert playlist_folder_name("Road Trip 2024") == "Road Trip 2024"
+    for bad in '\\/:*?"<>|':
+        assert bad not in playlist_folder_name(f"a{bad}b")
+    assert playlist_folder_name("  ...  ") == "Playlist"
+    assert playlist_folder_name("Chill. ") == "Chill"
+
+
+class VideoYDL(FakeYDL):
+    """Downloads one fake video per link; links containing 'bad' fail like a private video."""
+    def extract_info(self, url, download=True):
+        if "bad" in url:
+            raise DownloadError("ERROR: [youtube] bad: Private video. Sign in")
+        name = url.rsplit("/", 1)[-1]
+        out = Path(self.opts["outtmpl"]).parent / f"{name}.mp3"
+        for done in (1, 2):   # two progress ticks; Cancel is noticed on the tick after it's pressed
+            for hook in self.opts["progress_hooks"]:
+                hook({"status": "downloading", "filename": str(out), "downloaded_bytes": done,
+                      "total_bytes": 2})
+        out.write_text("music")
+        return {"requested_downloads": [{"filepath": str(out)}]}
+
+
+def make_playlist(*names, title="Road Trip"):
+    return PlaylistInfo(title, [PlaylistItem(f"https://youtu.be/{n}", n.upper()) for n in names], True)
+
+
+def run_playlist(tmp_path, playlist, **kw):
+    args = dict(fmt_id="mp3", quality="192k", output_dir=tmp_path / "out", cfg=CFG,
+                ffmpeg_dir=FFMPEG, ydl_class=VideoYDL, deno_path=None)
+    args.update(kw)
+    return convert_playlist(playlist, **args)
+
+
+def test_playlist_saves_every_video_into_a_subfolder(tmp_path):
+    events = []
+    result = run_playlist(tmp_path, make_playlist("a", "b", "c"), on_progress=events.append)
+    folder = tmp_path / "out" / "Road Trip"
+    assert result.folder == folder and result.total == 3
+    assert result.saved == [folder / "a.mp3", folder / "b.mp3", folder / "c.mp3"]
+    assert result.failed == [] and not result.cancelled
+    assert {(e.index, e.total) for e in events} == {(1, 3), (2, 3), (3, 3)}
+    assert [e.index for e in events if e.stage == "done"] == [1, 2, 3]
+
+
+def test_failed_video_is_skipped_and_reported(tmp_path):
+    result = run_playlist(tmp_path, make_playlist("a", "bad", "c"))
+    assert [p.name for p in result.saved] == ["a.mp3", "c.mp3"]
+    assert result.failed == [("BAD", "That video is private.")]
+
+
+def test_cancel_stops_batch_but_keeps_finished_videos(tmp_path):
+    event = threading.Event()
+
+    def cancel_during_second(p):
+        if p.index == 2 and p.stage == "downloading" and p.percent == 50.0:
+            event.set()
+
+    result = run_playlist(tmp_path, make_playlist("a", "b", "c"), cancel_event=event,
+                          on_progress=cancel_during_second)
+    assert result.cancelled
+    assert [p.name for p in result.saved] == ["a.mp3"]
+    assert sorted(p.name for p in result.folder.iterdir()) == ["a.mp3"]   # b cleaned up, c never started
+
+
+def test_cancel_before_anything_finished_removes_new_empty_folder(tmp_path):
+    event = threading.Event()
+    event.set()
+    result = run_playlist(tmp_path, make_playlist("a", "b"), cancel_event=event)
+    assert result.cancelled and result.saved == []
+    assert not result.folder.exists()
+
+
+def test_existing_folder_is_never_removed(tmp_path):
+    folder = tmp_path / "out" / "Road Trip"
+    folder.mkdir(parents=True)
+    result = run_playlist(tmp_path, make_playlist("bad"))
+    assert result.saved == [] and len(result.failed) == 1
+    assert folder.is_dir()
+
+
+def test_playlist_checks_choice_before_starting(tmp_path):
+    with pytest.raises(ConversionError, match="isn't available"):
+        run_playlist(tmp_path, make_playlist("a"), fmt_id="wav", quality="320k")
+    assert not (tmp_path / "out").exists()
+
+
+# ---------- Cancel never deletes files that were already there ----------
+
+def test_cleanup_skips_kept_files(tmp_path):
+    base = tmp_path / "Song.webm"
+    old, part = tmp_path / "Song.mp3", tmp_path / "Song.webm.part"
+    old.write_text("earlier download")
+    part.write_text("half")
+    cleanup_partial_files({str(base)}, set(), "mp3", keep={old})
+    assert old.is_file() and not part.exists()
+
+
+def test_cancel_keeps_same_named_file_from_before(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "My Song.mp3").write_text("from yesterday")
+    event = threading.Event()
+    event.set()
+    with pytest.raises(ConversionCancelled):
+        run(tmp_path, ydl_class=PartialYDL, cancel_event=event)
+    assert sorted(p.name for p in out.iterdir()) == ["My Song.mp3"]
+    assert (out / "My Song.mp3").read_text() == "from yesterday"
+
+
+def test_playlist_cancel_keeps_earlier_video_with_same_name(tmp_path):
+    playlist = PlaylistInfo("Dupes", [PlaylistItem("https://youtu.be/x/song", "Song"),
+                                      PlaylistItem("https://youtu.be/y/song", "Song (live)")], True)
+    event = threading.Event()
+
+    def cancel_during_second(p):
+        if p.index == 2 and p.stage == "downloading" and p.percent == 50.0:
+            event.set()
+
+    result = run_playlist(tmp_path, playlist, cancel_event=event, on_progress=cancel_during_second)
+    assert result.cancelled and [p.name for p in result.saved] == ["song.mp3"]
+    assert (result.folder / "song.mp3").read_text() == "music"

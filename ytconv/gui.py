@@ -8,13 +8,22 @@ from tkinter import TclError, filedialog, messagebox
 import customtkinter as ctk
 
 from .config import ConfigError, load_config
-from .converter import ConversionCancelled, ConversionError, Progress, convert
+from .converter import (
+    ConversionCancelled,
+    ConversionError,
+    Progress,
+    convert,
+    convert_playlist,
+    list_playlist,
+)
 from .paths import icon_path
 from .gui_logic import (
+    BatchTracker,
     ProgressTracker,
     format_id_from_label,
     format_labels,
     label_for,
+    playlist_summary,
     quality_choices,
 )
 
@@ -35,14 +44,17 @@ class App(ctk.CTk):
         self.running = False
         self.cancel_event = None       # set by the Cancel button, checked by the converter
         self.converting_now = False
+        self.kind = None               # "audio" or "video" for the current run
+
+        self.title(cfg.get("app_name", "Video Converter By Noje"))
 
         self.title(cfg.get("app_name", "Video Converter By Noje"))
         icon = icon_path()
         if icon:
             # CustomTkinter sets its own icon shortly after start, so set ours just after that.
             self.after(250, lambda: self.iconbitmap(str(icon)))
-        self.geometry("580x360")
-        self.minsize(480, 360)
+        self.geometry("580x400")
+        self.minsize(480, 400)
         self.grid_columnconfigure(1, weight=1)
 
         pad = {"padx": 12, "pady": 6}
@@ -176,13 +188,14 @@ class App(ctk.CTk):
         quality = self.quality_var.get()
         folder = self.folder_var.get().strip() or self.cfg["default_output_dir"]
 
-        self.tracker = ProgressTracker(self.cfg["formats"][fmt_id]["kind"])
+        self.kind = self.cfg["formats"][fmt_id]["kind"]
+        self.tracker = ProgressTracker(self.kind)
         self.cancel_event = threading.Event()
         self.converting_now = False
         self.open_btn.grid_remove()
         self.set_busy(True)
-        self.show_bar(0, moving=False)
-        self.set_status("Starting...")
+        self.show_bar(0, moving=True)       # moving bar while we look at the link
+        self.set_status("Checking link...")
 
         threading.Thread(target=self.worker, args=(url, fmt_id, quality, folder, self.cancel_event),
                          daemon=True).start()
@@ -190,9 +203,18 @@ class App(ctk.CTk):
     def worker(self, url, fmt_id, quality, folder, cancel_event):
         """Background thread: never touch widgets here, only put messages on the queue."""
         try:
-            path = convert(url, fmt_id, quality, folder, on_progress=self.events.put, cfg=self.cfg,
-                           cancel_event=cancel_event)
-            self.events.put(("ok", path))
+            playlist = list_playlist(url)
+            if cancel_event.is_set():
+                raise ConversionCancelled()
+            if not playlist.is_playlist:
+                path = convert(url, fmt_id, quality, folder, on_progress=self.events.put, cfg=self.cfg,
+                               cancel_event=cancel_event)
+                self.events.put(("ok", path))
+            else:
+                self.events.put(("batch_start", len(playlist.items)))
+                result = convert_playlist(playlist, fmt_id, quality, folder, on_progress=self.events.put,
+                                          cfg=self.cfg, cancel_event=cancel_event)
+                self.events.put(("batch_done", result))
         except ConversionCancelled:
             self.events.put(("cancelled", None))
         except ConversionError as e:
@@ -219,8 +241,22 @@ class App(ctk.CTk):
             return
 
         kind, payload = event
+        if kind == "batch_start":   # a playlist: one bar for all of its videos
+            self.tracker = BatchTracker(self.kind, payload)
+            if not self.cancel_event.is_set():
+                self.set_status(f"Found {payload} videos. Starting...")
+            return
+
         self.set_busy(False)
-        if kind == "ok":
+        if kind == "batch_done":
+            text, all_good = playlist_summary(payload)
+            nothing_saved = not payload.saved and not payload.cancelled
+            self.show_bar(0 if payload.cancelled else 1.0, moving=False)
+            self.set_status(text, SUCCESS if all_good else ERROR if nothing_saved else NORMAL)
+            if payload.saved:
+                self.last_folder = str(payload.folder)
+                self.open_btn.grid()
+        elif kind == "ok":
             self.show_bar(1.0, moving=False)
             self.last_folder = str(Path(payload).parent)
             self.set_status(f"Done! Saved: {Path(payload).name}", SUCCESS)

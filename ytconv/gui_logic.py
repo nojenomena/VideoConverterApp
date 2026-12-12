@@ -1,7 +1,7 @@
 """The window's logic, kept free of widgets so it can be unit-tested."""
 from typing import List, Tuple
 
-from .converter import Progress
+from .converter import PlaylistResult, Progress
 
 
 def format_labels(cfg: dict) -> List[str]:
@@ -70,3 +70,49 @@ class ProgressTracker:
         self.value = max(self.value, new_value)  # never move backwards
         part = f" (part {self.current_pass + 1} of {self.passes})" if self.passes > 1 else ""
         return self.value, f"Downloading{part}... {p.percent:.0f}%", False
+    
+
+class BatchTracker:
+    """One progress bar across a whole playlist.
+
+    Each video gets an equal slice of the bar. Inside its slice, the normal
+    ProgressTracker does the work (so video's two streams still fill smoothly).
+    Example: video 3 of 12 at 50% -> (2 + 0.5) / 12.
+    """
+
+    def __init__(self, kind: str, total: int):
+        self.kind = kind
+        self.total = max(1, total)
+        self.index = 1
+        self.inner = ProgressTracker(kind)
+        self.value = 0.0
+
+    def update(self, p: Progress) -> Tuple[float, str, bool]:
+        index = p.index or self.index
+        if index != self.index:          # the next video started: fresh tracker for it
+            self.index = index
+            self.inner = ProgressTracker(self.kind)
+        inner_value, text, moving = self.inner.update(p)
+        new_value = (self.index - 1 + inner_value) / self.total
+        self.value = max(self.value, new_value)   # never move backwards
+        return self.value, f"Video {self.index} of {self.total}: {text}", moving
+
+
+MAX_FAILED_SHOWN = 3
+
+
+def playlist_summary(result: PlaylistResult) -> Tuple[str, bool]:
+    """(status text, all_good) for the end of a playlist."""
+    saved = len(result.saved)
+    if result.cancelled:
+        kept = "1 finished video" if saved == 1 else f"{saved} finished videos"
+        text = f"Cancelled. Kept {kept}; any unfinished file was deleted."
+    else:
+        text = f"Done! Saved {saved} of {result.total}."
+    if result.failed:
+        lines = [f"\u2022 {title}: {reason}" for title, reason in result.failed[:MAX_FAILED_SHOWN]]
+        more = len(result.failed) - len(lines)
+        if more > 0:
+            lines.append(f"\u2022 ...and {more} more")
+        text += f" {len(result.failed)} failed:\n" + "\n".join(lines)
+    return text, not result.failed and not result.cancelled

@@ -79,3 +79,63 @@ def test_video_with_single_stream_still_reaches_converting():
     t.update(dl(100.0, "Download finished"))
     value, _, moving = t.update(Progress("converting", None, "Converting..."))
     assert value == pytest.approx(0.9) and moving
+
+
+# ---------- Playlists ----------
+
+from pathlib import Path
+
+from ytconv.converter import PlaylistResult
+from ytconv.gui_logic import BatchTracker, playlist_summary
+
+
+def vid(index, total, percent, message="Downloading...", stage="downloading"):
+    return Progress(stage, percent, message, index=index, total=total)
+
+
+def test_batch_bar_spans_the_whole_playlist():
+    t = BatchTracker("audio", 4)
+    value, text, _ = t.update(vid(1, 4, 50.0))
+    assert value == pytest.approx(0.45 / 4) and text.startswith("Video 1 of 4: ")
+    t.update(vid(1, 4, None, "Saved: a.mp3", stage="done"))
+    value, text, _ = t.update(vid(3, 4, 0.0, "Starting..."))     # video 2 failed, 3 starts
+    assert value == pytest.approx(2 / 4) and text == "Video 3 of 4: Starting..."
+    value, _, _ = t.update(vid(3, 4, 50.0))
+    assert value == pytest.approx((2 + 0.45) / 4)
+
+
+def test_batch_video_parts_and_converting_still_work():
+    t = BatchTracker("video", 2)
+    t.update(vid(2, 2, 100.0, "Download finished"))
+    value, text, _ = t.update(vid(2, 2, 50.0))
+    assert "Video 2 of 2" in text and "part 2 of 2" in text
+    value, _, moving = t.update(vid(2, 2, None, "Converting...", stage="converting"))
+    assert value == pytest.approx((1 + 0.9) / 2) and moving
+
+
+def result(saved=0, failed=(), total=3, cancelled=False):
+    return PlaylistResult(folder=Path("out/List"), total=total,
+                          saved=[Path(f"{i}.mp3") for i in range(saved)],
+                          failed=list(failed), cancelled=cancelled)
+
+
+def test_summary_all_saved():
+    assert playlist_summary(result(saved=3)) == ("Done! Saved 3 of 3.", True)
+
+
+def test_summary_lists_failures():
+    text, ok = playlist_summary(result(saved=2, failed=[("Song B", "That video is private.")]))
+    assert text == "Done! Saved 2 of 3. 1 failed:\n\u2022 Song B: That video is private." and not ok
+
+
+def test_summary_shortens_long_failure_lists():
+    failed = [(f"S{i}", "That video is unavailable (removed or blocked).") for i in range(5)]
+    text, _ = playlist_summary(result(saved=0, failed=failed, total=5))
+    assert "5 failed:" in text and "S2:" in text and "S3:" not in text and text.endswith("...and 2 more")
+    assert text.count("\n") == 4   # 3 titles + the "more" line
+
+
+def test_summary_after_cancel():
+    text, ok = playlist_summary(result(saved=1, cancelled=True))
+    assert text.startswith("Cancelled. Kept 1 finished video;") and not ok
+    assert "4 finished videos" in playlist_summary(result(saved=4, cancelled=True))[0]

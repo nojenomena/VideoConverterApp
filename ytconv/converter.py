@@ -4,9 +4,9 @@ The window (part 1c) calls convert() from a background thread and passes an
 on_progress callback to update its progress bar.
 """
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable, Optional, Set
+from typing import Callable, List, Optional, Set, Tuple
 
 from .config import load_config
 from .ffmpeg_locator import FFmpegNotFoundError, find_ffmpeg_dir
@@ -30,6 +30,8 @@ class Progress:
     stage: str               # "downloading", "converting" or "done"
     percent: Optional[float]  # 0-100 while downloading, else None
     message: str
+    index: Optional[int] = None   # playlists only: which video (1-based)...
+    total: Optional[int] = None   # ...out of how many
 
 
 ProgressCallback = Callable[[Progress], None]
@@ -76,7 +78,7 @@ def build_ydl_options(fmt_id: str, quality: str, cfg: dict, output_dir: Path,
     fmt = cfg["formats"][fmt_id]
     opts = {
         "outtmpl": str(Path(output_dir) / "%(title)s.%(ext)s"),
-        "noplaylist": True,          # playlist links: just the one video (parked)
+        "noplaylist": True,          # watch?v=X&list=Y: just that video (playlists go one by one)
         "windowsfilenames": True,    # strip characters Windows doesn't allow
         "ffmpeg_location": str(ffmpeg_dir),
         "quiet": True,
@@ -147,9 +149,11 @@ _FRIENDLY = [
     ("private video", "That video is private."),
     ("sign in to confirm your age", "That video is age-restricted and can't be downloaded."),
     ("video unavailable", "That video is unavailable (removed or blocked)."),
+    ("http error 404", "That video wasn't found (it may have been removed)."),
     ("unable to download webpage", "Couldn't reach the site. Check your internet connection."),
     ("getaddrinfo failed", "Couldn't reach the site. Check your internet connection."),
     ("requested format is not available", "That quality isn't available for this video. Try a lower one or 'best'."),
+    ("does not exist", "That playlist doesn't exist, or it isn't public."),
 ]
 
 
@@ -178,13 +182,17 @@ def _leftovers(path: str, fmt_id: str) -> Set[Path]:
     }
 
 
-def cleanup_partial_files(downloaded: Set[str], produced: Set[str], fmt_id: str) -> None:
-    """Delete what this run wrote. Does nothing if nothing was downloaded in this run,
-    so a file that was already in the folder is never touched."""
+def cleanup_partial_files(downloaded: Set[str], produced: Set[str], fmt_id: str,
+                          keep: Optional[Set[Path]] = None) -> None:
+    """Delete what this run wrote. Files in `keep` (what was in the folder before the run
+    started) are never touched, and nothing is touched if nothing was downloaded."""
     if not downloaded:
         return
+    keep = keep or set()
     for path in downloaded | produced:
         for leftover in _leftovers(path, fmt_id):
+            if leftover in keep:
+                continue  # was there before this run (e.g. an earlier video with the same name)
             try:
                 if leftover.is_file():
                     leftover.unlink()
@@ -199,6 +207,40 @@ def _final_path(info: dict, ydl, fmt_id: str) -> Path:
     if downloads and downloads[-1].get("filepath"):
         return Path(downloads[-1]["filepath"])
     return Path(ydl.prepare_filename(info)).with_suffix("." + fmt_id)
+
+
+def _check_choice(fmt_id: str, quality: str, cfg: dict) -> None:
+    if fmt_id not in cfg["formats"]:
+        raise ConversionError(f"Unknown format: {fmt_id}")
+    if quality not in cfg["formats"][fmt_id]["qualities"]:
+        raise ConversionError(f"Quality '{quality}' isn't available for {fmt_id}.")
+
+
+def _make_folder(folder: Path) -> None:
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise ConversionError(f"Can't use that output folder: {e}")
+
+
+def _resolve_ffmpeg(ffmpeg_dir: Optional[Path]) -> Path:
+    if ffmpeg_dir is not None:
+        return ffmpeg_dir
+    try:
+        return find_ffmpeg_dir()
+    except FFmpegNotFoundError as e:
+        raise ConversionError(str(e))
+
+
+def _files_in(folder: Path) -> Set[Path]:
+    try:
+        return {p for p in folder.iterdir() if p.is_file()}
+    except OSError:
+        return set()
+
+
+def _resolve_deno(deno_path):
+    return find_deno() if deno_path == AUTO else deno_path  # None is fine: yt-dlp's default
 
 
 def convert(url: str, fmt_id: str, quality: str, output_dir,
@@ -216,30 +258,17 @@ def convert(url: str, fmt_id: str, quality: str, output_dir,
         raise ConversionError("Paste a video link first.")
 
     cfg = cfg or load_config()
-    if fmt_id not in cfg["formats"]:
-        raise ConversionError(f"Unknown format: {fmt_id}")
-    if quality not in cfg["formats"][fmt_id]["qualities"]:
-        raise ConversionError(f"Quality '{quality}' isn't available for {fmt_id}.")
-
+    _check_choice(fmt_id, quality, cfg)
     output_dir = Path(output_dir)
-    try:
-        output_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as e:
-        raise ConversionError(f"Can't use that output folder: {e}")
-
-    if ffmpeg_dir is None:
-        try:
-            ffmpeg_dir = find_ffmpeg_dir()
-        except FFmpegNotFoundError as e:
-            raise ConversionError(str(e))
-
-    if deno_path == AUTO:
-        deno_path = find_deno()  # None is fine: yt-dlp falls back to its default
+    _make_folder(output_dir)
+    ffmpeg_dir = _resolve_ffmpeg(ffmpeg_dir)
+    deno_path = _resolve_deno(deno_path)
 
     if ydl_class is None:
         from yt_dlp import YoutubeDL as ydl_class
     from yt_dlp.utils import DownloadError
 
+    already_there = _files_in(output_dir)   # cleanup after Cancel must never delete these
     downloaded: Set[str] = set()
     produced: Set[str] = set()
     emit, progress_hook, pp_hook = _make_hooks(on_progress, cancel_event, downloaded, produced)
@@ -252,10 +281,133 @@ def convert(url: str, fmt_id: str, quality: str, output_dir,
             info = ydl.extract_info(url, download=True)
             final = _final_path(info, ydl, fmt_id)
     except ConversionCancelled:
-        cleanup_partial_files(downloaded, produced, fmt_id)
+        cleanup_partial_files(downloaded, produced, fmt_id, keep=already_there)
         raise
     except DownloadError as e:
         raise ConversionError(friendly_error(str(e)))
 
     emit(Progress("done", 100.0, f"Saved: {final.name}"))
     return final
+
+
+# ---------- playlists ----------
+
+@dataclass
+class PlaylistItem:
+    url: str
+    title: str
+
+
+@dataclass
+class PlaylistInfo:
+    title: str
+    items: List[PlaylistItem]
+    is_playlist: bool
+
+
+@dataclass
+class PlaylistResult:
+    folder: Path
+    total: int
+    saved: List[Path] = field(default_factory=list)
+    failed: List[Tuple[str, str]] = field(default_factory=list)   # (video title, reason)
+    cancelled: bool = False
+
+
+def list_playlist(url: str, ydl_class=None, deno_path=AUTO) -> PlaylistInfo:
+    """Find out whether `url` is a playlist and, if so, which videos it has.
+    Nothing is downloaded. A single-video link gives is_playlist=False."""
+    url = (url or "").strip()
+    if not url:
+        raise ConversionError("Paste a video link first.")
+    deno_path = _resolve_deno(deno_path)
+    if ydl_class is None:
+        from yt_dlp import YoutubeDL as ydl_class
+    from yt_dlp.utils import DownloadError
+
+    opts = {
+        "noplaylist": True,   # watch?v=X&list=Y stays one video
+        "quiet": True,
+        "no_warnings": True,
+    }
+    if deno_path:
+        opts["js_runtimes"] = {"deno": {"path": str(deno_path)}}
+    try:
+        with ydl_class(opts) as ydl:
+            # process=False: just read the list, don't look up every video in it
+            info = ydl.extract_info(url, download=False, process=False)
+    except DownloadError as e:
+        raise ConversionError(friendly_error(str(e)))
+
+    info = info or {}
+    if info.get("_type") not in ("playlist", "multi_video"):
+        return PlaylistInfo(info.get("title") or "", [PlaylistItem(url, info.get("title") or url)], False)
+
+    items = []
+    for entry in info.get("entries") or []:
+        if not entry:
+            continue
+        link = entry.get("url") or entry.get("webpage_url")
+        if link:
+            items.append(PlaylistItem(link, entry.get("title") or link))
+    if not items:
+        raise ConversionError("That playlist is empty (or none of its videos can be reached).")
+    return PlaylistInfo(info.get("title") or "Playlist", items, True)
+
+
+def playlist_folder_name(title: str) -> str:
+    """A folder name that is safe on Windows."""
+    from yt_dlp.utils import sanitize_filename
+    name = sanitize_filename(title or "").strip().rstrip(". ")
+    return name or "Playlist"
+
+
+def convert_playlist(playlist: PlaylistInfo, fmt_id: str, quality: str, output_dir,
+                     on_progress: Optional[ProgressCallback] = None,
+                     cfg: Optional[dict] = None, ffmpeg_dir: Optional[Path] = None,
+                     ydl_class=None, deno_path=AUTO,
+                     cancel_event: Optional[threading.Event] = None) -> PlaylistResult:
+    """Convert every video of `playlist` into a subfolder named after it.
+
+    A video that fails is skipped and listed in result.failed. Cancel stops the batch:
+    the video in progress is cleaned up, finished ones are kept (result.cancelled=True).
+    """
+    cfg = cfg or load_config()
+    _check_choice(fmt_id, quality, cfg)
+    ffmpeg_dir = _resolve_ffmpeg(ffmpeg_dir)
+    deno_path = _resolve_deno(deno_path)
+
+    folder = Path(output_dir) / playlist_folder_name(playlist.title)
+    existed = folder.exists()
+    _make_folder(folder)
+
+    total = len(playlist.items)
+    result = PlaylistResult(folder=folder, total=total)
+    for index, item in enumerate(playlist.items, start=1):
+        if cancel_event is not None and cancel_event.is_set():
+            result.cancelled = True
+            break
+
+        def tagged(p: Progress, index=index):
+            if on_progress:
+                on_progress(replace(p, index=index, total=total))
+
+        try:
+            path = convert(item.url, fmt_id, quality, folder, on_progress=tagged, cfg=cfg,
+                           ffmpeg_dir=ffmpeg_dir, ydl_class=ydl_class, deno_path=deno_path,
+                           cancel_event=cancel_event)
+            result.saved.append(path)
+        except ConversionCancelled:
+            result.cancelled = True
+            break
+        except ConversionError as e:
+            result.failed.append((item.title, str(e)))
+        except Exception as e:  # one broken video must not stop the rest
+            result.failed.append((item.title, f"Something went wrong: {e}"))
+
+    if not existed and not result.saved:
+        try:
+            folder.rmdir()   # don't leave an empty folder we made ourselves
+        except OSError:
+            pass
+    return result
