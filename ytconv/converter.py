@@ -91,10 +91,12 @@ def _video_options(fmt_id: str, quality: str) -> dict:
 
 def build_ydl_options(fmt_id: str, quality: str, cfg: dict, output_dir: Path,
                       ffmpeg_dir: Path, progress_hook=None, postprocessor_hook=None,
-                      deno_path: Optional[Path] = None) -> dict:
+                      deno_path: Optional[Path] = None, name_suffix: str = "") -> dict:
+    """`name_suffix` goes after the title, e.g. " (2)" for a second song with the same name."""
     fmt = cfg["formats"][fmt_id]
+    suffix = name_suffix.replace("%", "%%")   # a literal % must be doubled in yt-dlp templates
     opts = {
-        "outtmpl": str(Path(output_dir) / "%(title)s.%(ext)s"),
+        "outtmpl": str(Path(output_dir) / f"%(title)s{suffix}.%(ext)s"),
         "noplaylist": True,          # watch?v=X&list=Y: just that video (playlists go one by one)
         "windowsfilenames": True,    # strip characters Windows doesn't allow
         "ffmpeg_location": str(ffmpeg_dir),
@@ -271,10 +273,11 @@ def convert(url: str, fmt_id: str, quality: str, output_dir,
             cfg: Optional[dict] = None, ffmpeg_dir: Optional[Path] = None,
             ydl_class=None, deno_path=AUTO,
             cancel_event: Optional[threading.Event] = None,
-            album: Optional[str] = None) -> Path:
+            album: Optional[str] = None, name_suffix: str = "") -> Path:
     """Download `url` and convert it to `fmt_id` at `quality`. Returns the finished file's path.
 
     `album`: used as the album tag when the video doesn't have one of its own (playlists).
+    `name_suffix`: added after the title in the file name, e.g. " (2)".
 
     Raises ConversionError with a user-friendly message on any expected failure,
     or ConversionCancelled if `cancel_event` is set while it works.
@@ -299,7 +302,7 @@ def convert(url: str, fmt_id: str, quality: str, output_dir,
     produced: Set[str] = set()
     emit, progress_hook, pp_hook = _make_hooks(on_progress, cancel_event, downloaded, produced)
     opts = build_ydl_options(fmt_id, quality, cfg, output_dir, ffmpeg_dir, progress_hook, pp_hook,
-                             deno_path=deno_path)
+                             deno_path=deno_path, name_suffix=name_suffix)
 
     emit(Progress("downloading", 0.0, "Starting..."))
     try:
@@ -387,11 +390,14 @@ def list_playlist(url: str, ydl_class=None, deno_path=AUTO, whole_playlist: bool
         return PlaylistInfo(info.get("title") or "", [PlaylistItem(url, info.get("title") or url)], False)
 
     items = []
+    seen = set()
     for entry in info.get("entries") or []:
         if not entry:
             continue
         link = entry.get("url") or entry.get("webpage_url")
-        if link:
+        key = entry.get("id") or link
+        if link and key not in seen:      # the same video twice in a playlist: convert it once
+            seen.add(key)
             items.append(PlaylistItem(link, entry.get("title") or link))
     if not items:
         raise ConversionError("That playlist is empty (or none of its videos can be reached).")
@@ -426,6 +432,7 @@ def convert_playlist(playlist: PlaylistInfo, fmt_id: str, quality: str, output_d
 
     total = len(playlist.items)
     result = PlaylistResult(folder=folder, total=total)
+    names_used = {}   # file name (as Windows compares it) -> how many times used in this playlist
     for index, item in enumerate(playlist.items, start=1):
         if cancel_event is not None and cancel_event.is_set():
             result.cancelled = True
@@ -435,10 +442,15 @@ def convert_playlist(playlist: PlaylistInfo, fmt_id: str, quality: str, output_d
             if on_progress:
                 on_progress(replace(p, index=index, total=total))
 
+        # Different videos with the same title: "Song", "Song (2)", "Song (3)"...
+        name = playlist_folder_name(item.title).casefold()   # Windows ignores upper/lower case
+        names_used[name] = names_used.get(name, 0) + 1
+        suffix = f" ({names_used[name]})" if names_used[name] > 1 else ""
+
         try:
             path = convert(item.url, fmt_id, quality, folder, on_progress=tagged, cfg=cfg,
                            ffmpeg_dir=ffmpeg_dir, ydl_class=ydl_class, deno_path=deno_path,
-                           cancel_event=cancel_event, album=playlist.title)
+                           cancel_event=cancel_event, album=playlist.title, name_suffix=suffix)
             result.saved.append(path)
         except ConversionCancelled:
             result.cancelled = True

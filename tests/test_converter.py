@@ -607,3 +607,52 @@ def test_cancel_also_deletes_the_thumbnail(tmp_path):
         (tmp_path / name).write_text("x")
     cleanup_partial_files({str(base)}, set(), "mp3")
     assert list(tmp_path.iterdir()) == []
+
+
+# ---------- Same titles in a playlist ----------
+
+class TitleYDL(FakeYDL):
+    """Names the file from the template like real yt-dlp; skips files that already exist."""
+    titles = {}
+
+    def extract_info(self, url, download=True, extra_info=None):
+        name = self.opts["outtmpl"].replace("%(title)s", TitleYDL.titles[url]).replace("%(ext)s", "mp3")
+        out = Path(name.replace("%%", "%"))
+        if not out.exists():              # real yt-dlp: "has already been downloaded"
+            out.write_text(url)
+        return {"requested_downloads": [{"filepath": str(out)}]}
+
+
+def titled_playlist(*pairs):
+    TitleYDL.titles = {f"https://youtu.be/{vid}": title for vid, title in pairs}
+    return PlaylistInfo("Mix", [PlaylistItem(f"https://youtu.be/{vid}", title) for vid, title in pairs], True)
+
+
+def test_same_title_gets_a_number(tmp_path):
+    pl = titled_playlist(("a", "Song"), ("b", "Intro"), ("c", "Song"), ("d", "song"))
+    result = run_playlist(tmp_path, pl, ydl_class=TitleYDL)
+    assert [p.name for p in result.saved] == ["Song.mp3", "Intro.mp3", "Song (2).mp3", "song (3).mp3"]
+    assert (result.folder / "Song (2).mp3").read_text() == "https://youtu.be/c"   # really video c
+
+
+def test_running_the_same_playlist_again_reuses_the_same_names(tmp_path):
+    pl = titled_playlist(("a", "Song"), ("c", "Song"))
+    run_playlist(tmp_path, pl, ydl_class=TitleYDL)
+    again = run_playlist(tmp_path, pl, ydl_class=TitleYDL)
+    assert [p.name for p in again.saved] == ["Song.mp3", "Song (2).mp3"]
+    assert len(list(again.folder.iterdir())) == 2
+
+
+def test_percent_in_suffix_is_safe(tmp_path):
+    o = build_ydl_options("mp3", "192k", CFG, tmp_path, FFMPEG, name_suffix=" (100%)")
+    assert o["outtmpl"].endswith("%(title)s (100%%).%(ext)s")
+
+
+def test_same_video_twice_in_a_playlist_is_listed_once():
+    ListYDL.info = {"_type": "playlist", "title": "Dupes", "entries": [
+        {"_type": "url", "id": "A", "url": "https://youtu.be/A", "title": "Song"},
+        {"_type": "url", "id": "B", "url": "https://youtu.be/B", "title": "Song"},   # same title, other video
+        {"_type": "url", "id": "A", "url": "https://youtu.be/A", "title": "Song"},   # exact repeat
+    ]}
+    info = list_playlist("https://youtube.com/playlist?list=PL1", ydl_class=ListYDL, deno_path=None)
+    assert [i.url for i in info.items] == ["https://youtu.be/A", "https://youtu.be/B"]
