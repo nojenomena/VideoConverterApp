@@ -2,32 +2,25 @@
 import os
 import queue
 import threading
-from pathlib import Path
 from tkinter import TclError, filedialog, messagebox
 
 import customtkinter as ctk
 
 from .config import ConfigError, load_config
-from .converter import (
-    ConversionCancelled,
-    ConversionError,
-    PlaylistInfo,
-    Progress,
-    convert_link,
-    convert_playlist,
-)
+from .converter import Progress
 from .paths import icon_path
 from .ytdlp_info import max_age_days, version_line, ytdlp_version
 from .gui_logic import (
-    BatchTracker,
-    ProgressTracker,
-    error_message,
+    LinkQueue,
+    QueueTracker,
     format_id_from_label,
     format_labels,
-    is_video_in_playlist,
     label_for,
-    playlist_summary,
+    output_folder,
     quality_choices,
+    queue_summary,
+    run_queue,
+    short_link,
 )
 
 POLL_MS = 100                      # how often the window checks for progress messages
@@ -37,6 +30,9 @@ SUCCESS = "#2e9d5b"
 CANCEL_COLORS = ("#c0392b", "#962d22")   # Cancel button: normal, hover
 VERSION_COLOR = ("gray45", "gray60")     # small yt-dlp line at the bottom
 OLD_COLOR = ("#b36b00", "#f0ad4e")       # ...when yt-dlp is getting old
+HINT_COLOR = ("gray45", "gray60")        # "queue is empty" text
+MARKS = {"done": ("\u2713", SUCCESS), "failed": ("\u2717", ERROR), "": ("", NORMAL)}
+STATUS_COLORS = {"success": SUCCESS, "error": ERROR, "normal": NORMAL}
 
 
 class App(ctk.CTk):
@@ -50,33 +46,41 @@ class App(ctk.CTk):
         self.cancel_event = None       # set by the Cancel button, checked by the converter
         self.converting_now = False
         self.kind = None               # "audio" or "video" for the current run
-        self.checked_link = ""         # the link the playlist checkbox was last set up for
+        self.queue = LinkQueue()
+        self.queue_controls = []       # checkboxes and remove buttons, locked while running
 
         self.title(cfg.get("app_name", "Video Converter By Noje"))
         icon = icon_path()
         if icon:
             # CustomTkinter sets its own icon shortly after start, so set ours just after that.
             self.after(250, lambda: self.iconbitmap(str(icon)))
-        self.geometry("580x430")
-        self.minsize(480, 430)
+        self.geometry("600x560")
+        self.minsize(520, 560)
         self.grid_columnconfigure(1, weight=1)
 
         pad = {"padx": 12, "pady": 6}
 
-        # Row 0: link
+        # Row 0: link box + Paste / Add (Enter also adds)
         ctk.CTkLabel(self, text="Video link").grid(row=0, column=0, sticky="w", **pad)
         self.url_entry = ctk.CTkEntry(self, placeholder_text="https://www.youtube.com/watch?v=...")
         self.url_entry.grid(row=0, column=1, sticky="ew", **pad)
-        self.url_entry.bind("<KeyRelease>", lambda _event: self.on_link_change())
-        self.paste_btn = ctk.CTkButton(self, text="Paste", width=80, command=self.paste_link)
-        self.paste_btn.grid(row=0, column=2, **pad)
+        self.url_entry.bind("<Return>", lambda _event: self.add_from_entry())
+        buttons = ctk.CTkFrame(self, fg_color="transparent")
+        buttons.grid(row=0, column=2, padx=(0, 12), pady=6)
+        self.paste_btn = ctk.CTkButton(buttons, text="Paste", width=64, command=self.paste_link)
+        self.paste_btn.pack(side="left", padx=(0, 6))
+        self.add_btn = ctk.CTkButton(buttons, text="Add", width=64, command=self.add_from_entry)
+        self.add_btn.pack(side="left")
 
-        # Row 1: "Whole playlist" (only shown for a video inside a playlist)
-        self.whole_playlist_var = ctk.BooleanVar(value=False)
-        self.playlist_check = ctk.CTkCheckBox(self, text="Convert the whole playlist, not just this video",
-                                              variable=self.whole_playlist_var)
-        self.playlist_check.grid(row=1, column=1, columnspan=2, sticky="w", padx=12, pady=(0, 6))
-        self.playlist_check.grid_remove()
+        # Row 1: the queue (one row per link: mark, link, "whole playlist" when it applies, remove)
+        self.queue_frame = ctk.CTkScrollableFrame(self, height=110, label_text="Queue")
+        # CustomTkinter quirk: the scrollbar is 200 px tall by default and the box can't be
+        # shorter than it, so `height` above would be ignored. Let the scrollbar shrink.
+        scrollbar = getattr(self.queue_frame, "_scrollbar", None)
+        if scrollbar is not None:
+            scrollbar.configure(height=0)
+        self.queue_frame.grid(row=1, column=0, columnspan=3, sticky="ew", padx=12, pady=(0, 6))
+        self.queue_frame.grid_columnconfigure(1, weight=1)
 
         # Row 2: format
         ctk.CTkLabel(self, text="Format").grid(row=2, column=0, sticky="w", **pad)
@@ -110,11 +114,11 @@ class App(ctk.CTk):
         self.bar.set(0)
         self.bar.grid(row=6, column=0, columnspan=3, sticky="ew", **pad)
         self.bar.grid_remove()
-        self.status = ctk.CTkLabel(self, text="Paste a link, pick a format, then press Convert.",
-                                   text_color=NORMAL, wraplength=540, justify="left")
+        self.status = ctk.CTkLabel(self, text="Add links to the queue, pick a format, then press Convert.",
+                                   text_color=NORMAL, wraplength=560, justify="left")
         self.status.grid(row=7, column=0, columnspan=3, sticky="w", **pad)
 
-        # Row 8: open folder (only shown after a successful conversion)
+        # Row 8: open folder (only shown after something was saved)
         self.open_btn = ctk.CTkButton(self, text="Open folder", width=120, command=self.open_folder)
         self.open_btn.grid(row=8, column=0, columnspan=3, pady=(0, 12))
         self.open_btn.grid_remove()  # hidden; grid() brings it back in the same spot
@@ -123,36 +127,79 @@ class App(ctk.CTk):
         version_text, is_old = version_line(ytdlp_version(), max_age_days(cfg))
         self.version_label = ctk.CTkLabel(self, text=version_text, font=ctk.CTkFont(size=11),
                                           text_color=OLD_COLOR if is_old else VERSION_COLOR,
-                                          wraplength=540, justify="left")
+                                          wraplength=560, justify="left")
         self.version_label.grid(row=10, column=0, columnspan=3, sticky="w", padx=12, pady=(0, 8))
         self.grid_rowconfigure(9, weight=1)   # empty row 9 soaks up extra space, so this stays at the bottom
 
         self.on_format_change(self.format_var.get())
+        self.render_queue()
         self.after(POLL_MS, self.poll_events)
 
-    # ---------- simple actions ----------
+    # ---------- the queue ----------
 
     def paste_link(self):
+        """Paste and add in one click. Several links (one per line) are all added."""
         try:
-            text = self.clipboard_get().strip()
+            text = self.clipboard_get()
         except TclError:
-            return  # clipboard empty or not text
-        self.url_entry.delete(0, "end")
-        self.url_entry.insert(0, text)
-        self.on_link_change()
-
-    def on_link_change(self):
-        """Show the 'whole playlist' checkbox only for a video inside a playlist.
-        A different link always starts unticked, so a big playlist is never grabbed by accident."""
-        link = self.url_entry.get().strip()
-        if link == self.checked_link:
-            return
-        self.checked_link = link
-        self.whole_playlist_var.set(False)
-        if is_video_in_playlist(link):
-            self.playlist_check.grid()
+            text = ""  # clipboard empty or not text
+        added, note = self.queue.add_lines(text)
+        self.render_queue()
+        if note:
+            self.set_status(note, ERROR if added == 0 else NORMAL)
         else:
-            self.playlist_check.grid_remove()
+            self.set_status("Added 1 link to the queue." if added == 1 else f"Added {added} links to the queue.")
+
+    def add_from_entry(self):
+        if self.running:
+            return
+        added, note = self.queue.add(self.url_entry.get())
+        if added:
+            self.url_entry.delete(0, "end")
+            self.render_queue()
+            self.set_status("Added to the queue.")
+        else:
+            self.set_status(note, ERROR)
+
+    def remove_link(self, index: int):
+        if not self.running:
+            self.queue.remove(index)
+            self.render_queue()
+
+    def set_whole_playlist(self, index: int, var):
+        self.queue.items[index].whole_playlist = bool(var.get())
+
+    def render_queue(self):
+        """Redraw the queue list from self.queue."""
+        for child in self.queue_frame.winfo_children():
+            child.destroy()
+        self.queue_controls = []
+        if not self.queue.items:
+            ctk.CTkLabel(self.queue_frame, text="Empty. Paste a link, or type one and press Add.",
+                         text_color=HINT_COLOR).grid(row=0, column=0, columnspan=4, sticky="w", padx=6)
+            return
+        for i, item in enumerate(self.queue.items):
+            symbol, color = MARKS[item.mark]
+            ctk.CTkLabel(self.queue_frame, text=symbol, width=16, text_color=color).grid(
+                row=i, column=0, padx=(4, 2))
+            ctk.CTkLabel(self.queue_frame, text=short_link(item.url, 48), anchor="w").grid(
+                row=i, column=1, sticky="ew", padx=2)
+            if item.can_be_whole:
+                var = ctk.BooleanVar(value=item.whole_playlist)
+                check = ctk.CTkCheckBox(self.queue_frame, text="Whole playlist", variable=var, width=20,
+                                        command=lambda i=i, var=var: self.set_whole_playlist(i, var))
+                check.grid(row=i, column=2, padx=4)
+                self.queue_controls.append(check)
+            remove = ctk.CTkButton(self.queue_frame, text="\u2715", width=28, height=24,
+                                   fg_color="transparent", text_color=NORMAL, hover_color=("gray80", "gray30"),
+                                   command=lambda i=i: self.remove_link(i))
+            remove.grid(row=i, column=3, padx=(2, 4), pady=1)
+            self.queue_controls.append(remove)
+        if self.running:
+            for widget in self.queue_controls:
+                widget.configure(state="disabled")
+
+    # ---------- simple actions ----------
 
     def on_format_change(self, label: str):
         fmt_id = format_id_from_label(self.cfg, label)
@@ -173,11 +220,11 @@ class App(ctk.CTk):
         self.status.configure(text=text, text_color=color)
 
     def set_busy(self, busy: bool):
-        """Lock the inputs while working; the Convert button becomes Cancel."""
+        """Lock the inputs and the queue while working; the Convert button becomes Cancel."""
         self.running = busy
         state = "disabled" if busy else "normal"
-        for widget in (self.url_entry, self.paste_btn, self.playlist_check, self.format_menu,
-                       self.quality_menu, self.folder_entry, self.browse_btn):
+        for widget in (self.url_entry, self.paste_btn, self.add_btn, self.format_menu,
+                       self.quality_menu, self.folder_entry, self.browse_btn, *self.queue_controls):
             widget.configure(state=state)
         if busy:
             self.convert_btn.configure(text="Cancel", state="normal",
@@ -215,50 +262,39 @@ class App(ctk.CTk):
         self.set_status("Cancelling after this step..." if self.converting_now else "Cancelling...")
 
     def start_convert(self):
-        url = self.url_entry.get().strip()
-        if not url:
-            self.set_status("Paste a video link first.", ERROR)
+        if not self.queue.items:
+            if self.url_entry.get().strip():
+                self.set_status("Add it to the queue first (press Add or Enter).", ERROR)
+            else:
+                self.set_status("Add a video link to the queue first.", ERROR)
             return
         fmt_id = format_id_from_label(self.cfg, self.format_var.get())
         quality = self.quality_var.get()
         folder = self.folder_var.get().strip() or self.cfg["default_output_dir"]
-        self.on_link_change()   # in case the link changed without a key press
-        whole_playlist = self.whole_playlist_var.get() and is_video_in_playlist(url)
 
+        for item in self.queue.items:
+            item.mark = ""
         self.kind = self.cfg["formats"][fmt_id]["kind"]
-        self.tracker = ProgressTracker(self.kind)
+        self.tracker = QueueTracker(self.kind, len(self.queue.items))
         self.cancel_event = threading.Event()
         self.converting_now = False
         self.open_btn.grid_remove()
         self.set_busy(True)
+        self.render_queue()                 # clears the old marks, keeps rows locked
         self.bar.grid()                     # first Convert: the bar appears and then stays
-        self.show_bar(0, moving=True)       # moving bar while we look at the link
+        self.show_bar(0, moving=True)       # moving bar while we look at the first link
         self.set_status("Checking link...")
 
+        items = list(self.queue.items)      # the queue is locked while running
         threading.Thread(target=self.worker,
-                         args=(url, fmt_id, quality, folder, self.cancel_event, whole_playlist),
+                         args=(items, fmt_id, quality, folder, self.cancel_event),
                          daemon=True).start()
 
-    def worker(self, url, fmt_id, quality, folder, cancel_event, whole_playlist=False):
+    def worker(self, items, fmt_id, quality, folder, cancel_event):
         """Background thread: never touch widgets here, only put messages on the queue."""
         try:
-            # One look at the link: a single video downloads straight away, a playlist comes back.
-            found = convert_link(url, fmt_id, quality, folder, on_progress=self.events.put, cfg=self.cfg,
-                                 cancel_event=cancel_event, whole_playlist=whole_playlist)
-            if not isinstance(found, PlaylistInfo):
-                self.events.put(("ok", found))
-            else:
-                if cancel_event.is_set():
-                    raise ConversionCancelled()
-                playlist = found
-                self.events.put(("batch_start", len(playlist.items)))
-                result = convert_playlist(playlist, fmt_id, quality, folder, on_progress=self.events.put,
-                                          cfg=self.cfg, cancel_event=cancel_event)
-                self.events.put(("batch_done", result))
-        except ConversionCancelled:
-            self.events.put(("cancelled", None))
-        except ConversionError as e:
-            self.events.put(("error", error_message(e)))
+            result = run_queue(items, fmt_id, quality, folder, self.cfg, self.events.put, cancel_event)
+            self.events.put(("queue_done", (result, folder)))
         except Exception as e:  # anything unexpected still reaches the user
             self.events.put(("error", f"Unexpected error: {e}"))
 
@@ -281,30 +317,32 @@ class App(ctk.CTk):
             return
 
         kind, payload = event
-        if kind == "batch_start":   # a playlist: one bar for all of its videos
-            self.tracker = BatchTracker(self.kind, payload)
+        if kind == "link_start":
+            self.tracker.start_link(payload)
+            self.show_bar(self.tracker.value, moving=True)   # moving while we look at this link
             if not self.cancel_event.is_set():
-                self.set_status(f"Found {payload} videos. Starting...")
+                self.set_status(self.tracker.prefix() + "Checking link...")
+            return
+        if kind == "playlist_start":
+            self.tracker.start_playlist(payload)
+            if not self.cancel_event.is_set():
+                self.set_status(self.tracker.prefix() + f"Found {payload} videos. Starting...")
             return
 
         self.set_busy(False)
-        if kind == "batch_done":
-            text, all_good = playlist_summary(payload)
-            nothing_saved = not payload.saved and not payload.cancelled
-            self.show_bar(0 if payload.cancelled else 1.0, moving=False)
-            self.set_status(text, SUCCESS if all_good else ERROR if nothing_saved else NORMAL)
-            if payload.saved:
-                self.last_folder = str(payload.folder)
+        if kind == "queue_done":
+            result, folder = payload
+            for item, outcome in zip(self.queue.items, result.outcomes):
+                item.mark = outcome.mark
+            self.render_queue()
+            text, how = queue_summary(result)
+            self.show_bar(0 if result.cancelled else 1.0, moving=False)
+            self.set_status(text, STATUS_COLORS[how])
+            self.last_folder = output_folder(result, folder)
+            if self.last_folder:
                 self.open_btn.grid()
-        elif kind == "ok":
-            self.show_bar(1.0, moving=False)
-            self.last_folder = str(Path(payload).parent)
-            self.set_status(f"Done! Saved: {Path(payload).name}", SUCCESS)
-            self.open_btn.grid()
-        elif kind == "cancelled":
-            self.show_bar(0, moving=False)
-            self.set_status("Cancelled. Partial files were deleted.")
         else:
+            self.render_queue()
             self.show_bar(0, moving=False)
             self.set_status(payload, ERROR)
 

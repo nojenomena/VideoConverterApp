@@ -1,8 +1,18 @@
 """The window's logic, kept free of widgets so it can be unit-tested."""
-from typing import List, Tuple
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
-from .converter import ConversionError, PlaylistResult, Progress
+from .converter import (
+    ConversionCancelled,
+    ConversionError,
+    PlaylistInfo,
+    PlaylistResult,
+    Progress,
+    convert_link,
+    convert_playlist,
+)
 from .ytdlp_info import OUTDATED_HINT
 
 
@@ -147,3 +157,227 @@ def is_video_in_playlist(url: str) -> bool:
         return True
     host = (parts.hostname or "").lower()
     return host in ("youtu.be", "www.youtu.be") and bool(parts.path.strip("/"))
+
+
+# ---------- the queue of links ----------
+
+@dataclass
+class QueueItem:
+    url: str
+    whole_playlist: bool = False   # only used when the link is a video inside a playlist
+    mark: str = ""                 # "" before a run, then "done" or "failed"
+
+    @property
+    def can_be_whole(self) -> bool:
+        return is_video_in_playlist(self.url)
+
+
+class LinkQueue:
+    """The links waiting to be converted, in order. Same link twice is ignored."""
+
+    def __init__(self):
+        self.items: List[QueueItem] = []
+
+    def __len__(self):
+        return len(self.items)
+
+    def add(self, url: str) -> Tuple[bool, str]:
+        """(added?, note for the status line)."""
+        url = (url or "").strip()
+        if not url:
+            return False, "Paste a video link first."
+        if any(item.url == url for item in self.items):
+            return False, "That link is already in the queue."
+        self.items.append(QueueItem(url))
+        return True, ""
+
+    def add_lines(self, text: str) -> Tuple[int, str]:
+        """Add every non-empty line (pasting several links at once). (how many added, note)."""
+        added, skipped = 0, 0
+        for line in (text or "").splitlines():
+            if not line.strip():
+                continue
+            ok, _ = self.add(line)
+            added += ok
+            skipped += not ok
+        if added == 0 and skipped == 0:
+            return 0, "The clipboard has no link in it."
+        if skipped:
+            same = "1 link was" if skipped == 1 else f"{skipped} links were"
+            return added, f"{same} already in the queue."
+        return added, ""
+
+    def remove(self, index: int) -> None:
+        if 0 <= index < len(self.items):
+            del self.items[index]
+
+
+def short_link(url: str, max_len: int = 60) -> str:
+    """A link shortened for the queue list: drops https://www. and cuts the middle if long."""
+    text = (url or "").strip()
+    for prefix in ("https://", "http://"):
+        if text.lower().startswith(prefix):
+            text = text[len(prefix):]
+            break
+    if text.lower().startswith("www."):
+        text = text[4:]
+    if len(text) <= max_len:
+        return text
+    keep = max_len - 3
+    return text[: keep - keep // 3] + "..." + text[-(keep // 3):]
+
+
+class QueueTracker:
+    """One progress bar across the whole queue: each link gets an equal slice, and inside
+    it the normal single-video or playlist tracker does the work."""
+
+    def __init__(self, kind: str, total_links: int):
+        self.kind = kind
+        self.total = max(1, total_links)
+        self.link = 1
+        self.inner = ProgressTracker(kind)
+        self.value = 0.0
+
+    def start_link(self, link: int) -> None:
+        self.link = link
+        self.inner = ProgressTracker(self.kind)
+        self.value = max(self.value, (link - 1) / self.total)
+
+    def start_playlist(self, videos: int) -> None:
+        self.inner = BatchTracker(self.kind, videos)
+
+    def prefix(self) -> str:
+        return f"Link {self.link} of {self.total} \u00b7 " if self.total > 1 else ""
+
+    def update(self, p: Progress) -> Tuple[float, str, bool]:
+        inner_value, text, moving = self.inner.update(p)
+        self.value = max(self.value, (self.link - 1 + inner_value) / self.total)
+        return self.value, self.prefix() + text, moving
+
+
+@dataclass
+class LinkOutcome:
+    url: str
+    path: Optional[Path] = None              # a single video's file
+    playlist: Optional[PlaylistResult] = None
+    error: str = ""
+    outdated: bool = False
+
+    @property
+    def mark(self) -> str:
+        """The queue-list mark: "done", "failed", or "" for a playlist that was cancelled part-way."""
+        if self.playlist is not None and self.playlist.cancelled:
+            return ""
+        return "done" if self.ok else "failed"
+
+    @property
+    def ok(self) -> bool:
+        if self.playlist is not None:
+            return bool(self.playlist.saved) and not self.playlist.cancelled
+        return self.path is not None
+
+
+@dataclass
+class QueueResult:
+    outcomes: List[LinkOutcome] = field(default_factory=list)
+    total: int = 0
+    cancelled: bool = False
+
+
+def run_queue(items: List[QueueItem], fmt_id: str, quality: str, folder, cfg: dict,
+              emit: Callable, cancel_event,
+              convert_link_fn=convert_link, convert_playlist_fn=convert_playlist) -> QueueResult:
+    """Convert every link in order (runs on the worker thread). Sends ("link_start", n) and
+    ("playlist_start", videos) messages plus Progress events through `emit`.
+    A failed link is skipped; Cancel stops the queue and keeps what's finished."""
+    result = QueueResult(total=len(items))
+    for number, item in enumerate(items, start=1):
+        if cancel_event.is_set():
+            result.cancelled = True
+            break
+        emit(("link_start", number))
+        outcome = LinkOutcome(item.url)
+        try:
+            found = convert_link_fn(item.url, fmt_id, quality, folder, on_progress=emit, cfg=cfg,
+                                    cancel_event=cancel_event,
+                                    whole_playlist=item.whole_playlist and item.can_be_whole)
+            if isinstance(found, PlaylistInfo):
+                if cancel_event.is_set():
+                    raise ConversionCancelled()
+                emit(("playlist_start", len(found.items)))
+                outcome.playlist = convert_playlist_fn(found, fmt_id, quality, folder, on_progress=emit,
+                                                       cfg=cfg, cancel_event=cancel_event)
+                outcome.outdated = outcome.playlist.maybe_outdated
+                if outcome.playlist.cancelled:
+                    result.outcomes.append(outcome)
+                    result.cancelled = True
+                    break
+            else:
+                outcome.path = found
+        except ConversionCancelled:
+            result.cancelled = True
+            break
+        except ConversionError as e:
+            outcome.error, outcome.outdated = str(e), e.outdated
+        except Exception as e:  # one broken link must not stop the rest
+            outcome.error = f"Unexpected error: {e}"
+        result.outcomes.append(outcome)
+    return result
+
+
+def queue_summary(result: QueueResult) -> Tuple[str, str]:
+    """(status text, "success" | "error" | "normal") for the end of a queue run."""
+    outcomes = result.outcomes
+    # One link: the same messages as before the queue existed.
+    if result.total == 1 and result.cancelled:
+        if outcomes and outcomes[0].playlist is not None:
+            return playlist_summary(outcomes[0].playlist)[0], "normal"
+        return "Cancelled. Partial files were deleted.", "normal"
+    if result.total == 1 and len(outcomes) == 1:
+        only = outcomes[0]
+        if only.playlist is not None:
+            text, all_good = playlist_summary(only.playlist)
+            return text, "success" if all_good else ("error" if not only.playlist.saved else "normal")
+        if only.path is not None:
+            return f"Done! Saved: {only.path.name}", "success"
+        return only.error + (f"\n{OUTDATED_HINT}" if only.outdated else ""), "error"
+
+    done = sum(o.ok for o in outcomes)
+    if result.cancelled:
+        # a playlist stopped part-way still left its finished videos behind
+        kept = sum(o.ok or bool(o.playlist and o.playlist.saved) for o in outcomes)
+        links = "1 link" if kept == 1 else f"{kept} links"
+        text = f"Cancelled. Finished files from {links} were kept; any unfinished file was deleted."
+    else:
+        text = f"Done! {done} of {result.total} links converted."
+    lines = []
+    for o in outcomes:
+        if o.error:
+            lines.append(f"\u2022 {short_link(o.url, 40)}: {o.error}")
+        elif o.playlist is not None and o.playlist.failed:
+            n = len(o.playlist.failed)
+            lines.append(f"\u2022 {o.playlist.folder.name}: {n} video{'s' if n > 1 else ''} failed")
+    if lines:
+        shown = lines[:MAX_FAILED_SHOWN]
+        if len(lines) > len(shown):
+            shown.append(f"\u2022 ...and {len(lines) - len(shown)} more")
+        text += "\n" + "\n".join(shown)
+    if any(o.outdated for o in outcomes):
+        text += "\n" + OUTDATED_HINT
+    if result.cancelled:
+        return text, "normal"
+    return text, "success" if done == result.total and not lines else ("error" if done == 0 else "normal")
+
+
+def output_folder(result: QueueResult, default_folder: str) -> Optional[str]:
+    """Where "Open folder" should go: the one place everything landed, else the Save-to folder.
+    None if nothing was saved."""
+    places = set()
+    for o in result.outcomes:
+        if o.path is not None:
+            places.add(str(o.path.parent))
+        elif o.playlist is not None and o.playlist.saved:
+            places.add(str(o.playlist.folder))
+    if not places:
+        return None
+    return places.pop() if len(places) == 1 else default_folder

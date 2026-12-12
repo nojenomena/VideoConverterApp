@@ -187,3 +187,192 @@ from ytconv.gui_logic import is_video_in_playlist
 ])
 def test_is_video_in_playlist(url, expected):
     assert is_video_in_playlist(url) is expected
+
+
+# ---------- The queue ----------
+
+import threading
+
+from ytconv.converter import ConversionCancelled, PlaylistInfo, PlaylistItem
+from ytconv.gui_logic import (
+    LinkQueue,
+    QueueItem,
+    QueueResult,
+    LinkOutcome,
+    QueueTracker,
+    output_folder,
+    queue_summary,
+    run_queue,
+    short_link,
+)
+
+
+def test_queue_add_ignores_empty_and_duplicates():
+    q = LinkQueue()
+    assert q.add("  https://youtu.be/a  ") == (True, "")
+    assert q.add("https://youtu.be/a") == (False, "That link is already in the queue.")
+    assert q.add("   ") == (False, "Paste a video link first.")
+    assert [i.url for i in q.items] == ["https://youtu.be/a"]
+
+
+def test_paste_several_lines_adds_each_link():
+    q = LinkQueue()
+    q.add("https://youtu.be/a")
+    added, note = q.add_lines("https://youtu.be/a\n\nhttps://youtu.be/b\r\nhttps://youtu.be/c\n")
+    assert added == 2 and note == "1 link was already in the queue."
+    assert [i.url for i in q.items] == ["https://youtu.be/a", "https://youtu.be/b", "https://youtu.be/c"]
+    assert q.add_lines("  \n ") == (0, "The clipboard has no link in it.")
+
+
+def test_queue_remove():
+    q = LinkQueue()
+    for u in ("a", "b", "c"):
+        q.add(u)
+    q.remove(1)
+    q.remove(9)          # out of range: nothing happens
+    assert [i.url for i in q.items] == ["a", "c"]
+
+
+def test_whole_playlist_only_offered_for_a_video_inside_a_playlist():
+    assert QueueItem("https://www.youtube.com/watch?v=a&list=PL1").can_be_whole
+    assert not QueueItem("https://www.youtube.com/watch?v=a").can_be_whole
+    assert not QueueItem("https://www.youtube.com/playlist?list=PL1").can_be_whole
+
+
+def test_short_link():
+    assert short_link("https://www.youtube.com/watch?v=abc") == "youtube.com/watch?v=abc"
+    long = "https://www.youtube.com/watch?v=abc&list=" + "P" * 80
+    s = short_link(long, 40)
+    assert len(s) == 40 and "..." in s and s.startswith("youtube.com/watch")
+
+
+def test_queue_bar_spans_all_links():
+    t = QueueTracker("audio", 4)
+    t.start_link(1)
+    value, text, _ = t.update(dl(50.0))
+    assert value == pytest.approx(0.45 / 4) and text.startswith("Link 1 of 4 \u00b7 Downloading")
+    t.start_link(3)                                   # link 2 failed straight away
+    assert t.value == pytest.approx(2 / 4)
+    t.start_playlist(2)
+    value, text, _ = t.update(vid(2, 2, 50.0))        # 2nd of 2 videos, half way
+    assert value == pytest.approx((2 + (1 + 0.45) / 2) / 4)
+    assert text.startswith("Link 3 of 4 \u00b7 Video 2 of 2: ")
+
+
+def test_single_link_has_no_link_prefix():
+    t = QueueTracker("audio", 1)
+    t.start_link(1)
+    assert t.update(dl(50.0))[1] == "Downloading... 50%"
+
+
+# --- run_queue with fake converters ---
+
+class FakeRun:
+    """Fake convert_link / convert_playlist: 'bad' links fail, 'list' links are playlists."""
+    def __init__(self, cancel_on=None):
+        self.calls = []
+        self.cancel_on = cancel_on
+
+    def link(self, url, fmt_id, quality, folder, on_progress=None, cfg=None, cancel_event=None,
+             whole_playlist=False):
+        self.calls.append((url, whole_playlist))
+        if self.cancel_on == url:
+            cancel_event.set()
+            raise ConversionCancelled()
+        if "bad" in url:
+            raise ConversionError("That video is private.")
+        if "list" in url:
+            return PlaylistInfo("Road Trip", [PlaylistItem("v1", "A"), PlaylistItem("v2", "B")], True)
+        on_progress(Progress("done", 100.0, "Saved"))
+        return Path(folder) / f"{url}.mp3"
+
+    def playlist(self, playlist, fmt_id, quality, folder, on_progress=None, cfg=None, cancel_event=None):
+        return PlaylistResult(folder=Path(folder) / playlist.title, total=2,
+                              saved=[Path(folder) / playlist.title / "A.mp3"],
+                              failed=[("B", "That video is private.")])
+
+
+def queue_of(*urls):
+    return [QueueItem(u) for u in urls]
+
+
+def run_fake(items, fake, event=None):
+    sent = []
+    result = run_queue(items, "mp3", "192k", "out", {}, sent.append, event or threading.Event(),
+                       convert_link_fn=fake.link, convert_playlist_fn=fake.playlist)
+    return result, sent
+
+
+def test_queue_runs_in_order_skipping_failures():
+    fake = FakeRun()
+    result, sent = run_fake(queue_of("one", "bad", "list", "two"), fake)
+    assert [c[0] for c in fake.calls] == ["one", "bad", "list", "two"]
+    assert [o.ok for o in result.outcomes] == [True, False, True, True]
+    assert ("link_start", 3) in sent and ("playlist_start", 2) in sent
+    text, how = queue_summary(result)
+    assert text.startswith("Done! 3 of 4 links converted.") and how == "normal"
+    assert "bad: That video is private." in text and "Road Trip: 1 video failed" in text
+
+
+def test_whole_playlist_only_passed_when_ticked_and_it_applies():
+    fake = FakeRun()
+    items = [QueueItem("https://www.youtube.com/watch?v=a&list=PL1", whole_playlist=True),
+             QueueItem("https://www.youtube.com/watch?v=b", whole_playlist=True),
+             QueueItem("https://www.youtube.com/watch?v=c&list=PL2")]
+    run_fake(items, fake)
+    assert [c[1] for c in fake.calls] == [True, False, False]
+
+
+def test_cancel_stops_the_queue_and_keeps_finished_links():
+    fake = FakeRun(cancel_on="two")
+    result, _ = run_fake(queue_of("one", "two", "three"), fake)
+    assert result.cancelled and [c[0] for c in fake.calls] == ["one", "two"]
+    assert queue_summary(result) == (
+        "Cancelled. Finished files from 1 link were kept; any unfinished file was deleted.", "normal")
+
+
+def test_cancelled_playlist_with_finished_videos_counts_as_kept():
+    stopped = PlaylistResult(folder=Path("out/L"), total=3, saved=[Path("1.mp3")], cancelled=True)
+    r = QueueResult(total=3, cancelled=True, outcomes=[LinkOutcome("a", path=Path("out/a.mp3")),
+                                                      LinkOutcome("l", playlist=stopped)])
+    assert queue_summary(r)[0].startswith("Cancelled. Finished files from 2 links were kept;")
+
+
+def test_all_good_is_success_and_nothing_good_is_error():
+    assert queue_summary(run_fake(queue_of("one", "two"), FakeRun())[0]) == \
+        ("Done! 2 of 2 links converted.", "success")
+    text, how = queue_summary(run_fake(queue_of("bad1", "bad2"), FakeRun())[0])
+    assert text.startswith("Done! 0 of 2 links converted.") and how == "error"
+
+
+def test_one_link_keeps_the_old_messages():
+    assert queue_summary(run_fake(queue_of("one"), FakeRun())[0]) == ("Done! Saved: one.mp3", "success")
+    assert queue_summary(run_fake(queue_of("bad"), FakeRun())[0]) == ("That video is private.", "error")
+    assert queue_summary(run_fake(queue_of("one"), FakeRun(cancel_on="one"))[0]) == \
+        ("Cancelled. Partial files were deleted.", "normal")
+    text, _ = queue_summary(run_fake(queue_of("list"), FakeRun())[0])
+    assert text.startswith("Done! Saved 1 of 2.")
+
+
+def test_outdated_hint_once_for_the_queue():
+    r = QueueResult(total=2, outcomes=[LinkOutcome("a", error="Blocked.", outdated=True),
+                                       LinkOutcome("b", error="Blocked.", outdated=True)])
+    assert queue_summary(r)[0].count(OUTDATED_HINT) == 1
+
+
+def test_marks_after_a_run():
+    assert LinkOutcome("a", path=Path("a.mp3")).mark == "done"
+    assert LinkOutcome("a", error="x").mark == "failed"
+    cancelled = PlaylistResult(folder=Path("L"), total=3, saved=[Path("1.mp3")], cancelled=True)
+    assert LinkOutcome("a", playlist=cancelled).mark == ""
+
+
+def test_open_folder_goes_where_everything_landed():
+    one_place = QueueResult(total=2, outcomes=[LinkOutcome("a", path=Path("out/a.mp3")),
+                                               LinkOutcome("b", path=Path("out/b.mp3"))])
+    assert output_folder(one_place, "default") == str(Path("out"))
+    two_places = QueueResult(total=2, outcomes=[
+        LinkOutcome("a", path=Path("out/a.mp3")),
+        LinkOutcome("l", playlist=PlaylistResult(folder=Path("out/List"), total=1, saved=[Path("x.mp3")]))])
+    assert output_folder(two_places, "default") == "default"
+    assert output_folder(QueueResult(total=1, outcomes=[LinkOutcome("a", error="x")]), "default") is None
