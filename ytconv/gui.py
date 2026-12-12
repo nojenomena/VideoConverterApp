@@ -17,9 +17,11 @@ from .converter import (
     list_playlist,
 )
 from .paths import icon_path
+from .ytdlp_info import max_age_days, version_line, ytdlp_version
 from .gui_logic import (
     BatchTracker,
     ProgressTracker,
+    error_message,
     format_id_from_label,
     format_labels,
     label_for,
@@ -32,6 +34,8 @@ NORMAL = ("gray10", "gray90")      # (light mode, dark mode) text colour
 ERROR = "#d9534f"
 SUCCESS = "#2e9d5b"
 CANCEL_COLORS = ("#c0392b", "#962d22")   # Cancel button: normal, hover
+VERSION_COLOR = ("gray45", "gray60")     # small yt-dlp line at the bottom
+OLD_COLOR = ("#b36b00", "#f0ad4e")       # ...when yt-dlp is getting old   # Cancel button: normal, hover
 
 
 class App(ctk.CTk):
@@ -47,14 +51,12 @@ class App(ctk.CTk):
         self.kind = None               # "audio" or "video" for the current run
 
         self.title(cfg.get("app_name", "Video Converter By Noje"))
-
-        self.title(cfg.get("app_name", "Video Converter By Noje"))
         icon = icon_path()
         if icon:
             # CustomTkinter sets its own icon shortly after start, so set ours just after that.
             self.after(250, lambda: self.iconbitmap(str(icon)))
-        self.geometry("580x400")
-        self.minsize(480, 400)
+        self.geometry("580x430")
+        self.minsize(480, 430)
         self.grid_columnconfigure(1, weight=1)
 
         pad = {"padx": 12, "pady": 6}
@@ -105,6 +107,14 @@ class App(ctk.CTk):
         self.open_btn = ctk.CTkButton(self, text="Open folder", width=120, command=self.open_folder)
         self.open_btn.grid(row=7, column=0, columnspan=3, pady=(0, 12))
         self.open_btn.grid_remove()  # hidden; grid() brings it back in the same spot
+
+        # Row 9: which yt-dlp is inside, and a warning when it's old (checked offline)
+        version_text, is_old = version_line(ytdlp_version(), max_age_days(cfg))
+        self.version_label = ctk.CTkLabel(self, text=version_text, font=ctk.CTkFont(size=11),
+                                          text_color=OLD_COLOR if is_old else VERSION_COLOR,
+                                          wraplength=540, justify="left")
+        self.version_label.grid(row=9, column=0, columnspan=3, sticky="w", padx=12, pady=(0, 8))
+        self.grid_rowconfigure(8, weight=1)   # empty row 8 soaks up extra space, so this stays at the bottom
 
         self.on_format_change(self.format_var.get())
         self.after(POLL_MS, self.poll_events)
@@ -218,7 +228,7 @@ class App(ctk.CTk):
         except ConversionCancelled:
             self.events.put(("cancelled", None))
         except ConversionError as e:
-            self.events.put(("error", str(e)))
+            self.events.put(("error", error_message(e)))
         except Exception as e:  # anything unexpected still reaches the user
             self.events.put(("error", f"Unexpected error: {e}"))
 

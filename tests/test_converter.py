@@ -452,3 +452,44 @@ def test_playlist_cancel_keeps_earlier_video_with_same_name(tmp_path):
     result = run_playlist(tmp_path, playlist, cancel_event=event, on_progress=cancel_during_second)
     assert result.cancelled and [p.name for p in result.saved] == ["song.mp3"]
     assert (result.folder / "song.mp3").read_text() == "music"
+
+
+# ---------- yt-dlp may be out of date ----------
+
+def test_bot_check_error_is_friendly_and_flagged_outdated(tmp_path):
+    FakeYDL.error = "ERROR: [youtube] abc: Sign in to confirm you\u2019re not a bot. Use --cookies"
+    with pytest.raises(ConversionError, match="not a bot") as info:
+        run(tmp_path)
+    assert info.value.outdated is True
+
+
+def test_403_is_friendly_and_flagged_outdated(tmp_path):
+    FakeYDL.error = "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+    with pytest.raises(ConversionError, match="HTTP 403") as info:
+        run(tmp_path)
+    assert info.value.outdated is True
+
+
+def test_normal_errors_are_not_flagged(tmp_path):
+    FakeYDL.error = "ERROR: [youtube] abc: Private video. Sign in if you've been granted access"
+    with pytest.raises(ConversionError) as info:
+        run(tmp_path)
+    assert info.value.outdated is False
+
+
+def test_list_playlist_flags_outdated_errors():
+    FakeYDL.error = "ERROR: [youtube:tab] PL1: Unable to extract yt initial data"
+    with pytest.raises(ConversionError) as info:
+        list_playlist("https://youtube.com/playlist?list=PL1", ydl_class=ListYDL, deno_path=None)
+    assert info.value.outdated is True
+
+
+def test_playlist_remembers_outdated_failures(tmp_path):
+    class BotYDL(VideoYDL):
+        def extract_info(self, url, download=True):
+            if "bot" in url:
+                raise DownloadError("ERROR: [youtube] x: Sign in to confirm you're not a bot")
+            return super().extract_info(url, download)
+
+    assert not run_playlist(tmp_path / "a", make_playlist("a", "bad"), ydl_class=BotYDL).maybe_outdated
+    assert run_playlist(tmp_path / "b", make_playlist("a", "bot"), ydl_class=BotYDL).maybe_outdated

@@ -139,3 +139,28 @@ def test_summary_after_cancel():
     text, ok = playlist_summary(result(saved=1, cancelled=True))
     assert text.startswith("Cancelled. Kept 1 finished video;") and not ok
     assert "4 finished videos" in playlist_summary(result(saved=4, cancelled=True))[0]
+
+
+# ---------- yt-dlp may be out of date ----------
+
+from ytconv.converter import ConversionError
+from ytconv.gui_logic import error_message
+from ytconv.ytdlp_info import OUTDATED_HINT
+
+
+def test_outdated_hint_shown_once_after_failures():
+    r = result(saved=1, failed=[("A", "The site refused the download (HTTP 403)."),
+                                ("B", "The site refused the download (HTTP 403).")])
+    r.maybe_outdated = True
+    text, _ = playlist_summary(r)
+    assert text.count(OUTDATED_HINT) == 1 and text.endswith(OUTDATED_HINT)
+
+
+def test_no_hint_for_normal_failures():
+    text, _ = playlist_summary(result(saved=2, failed=[("B", "That video is private.")]))
+    assert OUTDATED_HINT not in text
+
+
+def test_error_message_adds_hint_only_when_outdated():
+    assert error_message(ConversionError("That video is private.")) == "That video is private."
+    assert error_message(ConversionError("Blocked.", outdated=True)) == f"Blocked.\n{OUTDATED_HINT}"

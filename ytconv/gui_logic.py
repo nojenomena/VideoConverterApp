@@ -1,7 +1,8 @@
 """The window's logic, kept free of widgets so it can be unit-tested."""
 from typing import List, Tuple
 
-from .converter import PlaylistResult, Progress
+from .converter import ConversionError, PlaylistResult, Progress
+from .ytdlp_info import OUTDATED_HINT
 
 
 def format_labels(cfg: dict) -> List[str]:
@@ -115,4 +116,11 @@ def playlist_summary(result: PlaylistResult) -> Tuple[str, bool]:
         if more > 0:
             lines.append(f"\u2022 ...and {more} more")
         text += f" {len(result.failed)} failed:\n" + "\n".join(lines)
+    if result.maybe_outdated:
+        text += "\n" + OUTDATED_HINT    # once, not on every failed line
     return text, not result.failed and not result.cancelled
+
+
+def error_message(e: ConversionError) -> str:
+    """The error text for the window, plus the update hint when it looks like an old yt-dlp."""
+    return f"{e}\n{OUTDATED_HINT}" if getattr(e, "outdated", False) else str(e)

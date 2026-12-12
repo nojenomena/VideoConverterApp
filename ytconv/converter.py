@@ -11,6 +11,7 @@ from typing import Callable, List, Optional, Set, Tuple
 from .config import load_config
 from .ffmpeg_locator import FFmpegNotFoundError, find_ffmpeg_dir
 from .js_runtime import find_deno
+from .ytdlp_info import looks_outdated
 
 LOSSLESS = "lossless"
 BEST = "best"
@@ -18,7 +19,13 @@ AUTO = "auto"  # deno_path default: look for Deno automatically
 
 
 class ConversionError(Exception):
-    """A problem the user should see as a plain message (bad link, private video...)."""
+    """A problem the user should see as a plain message (bad link, private video...).
+
+    `outdated` is True when the error looks like yt-dlp needs updating."""
+
+    def __init__(self, message: str = "", outdated: bool = False):
+        super().__init__(message)
+        self.outdated = outdated
 
 
 class ConversionCancelled(Exception):
@@ -150,6 +157,8 @@ _FRIENDLY = [
     ("sign in to confirm your age", "That video is age-restricted and can't be downloaded."),
     ("video unavailable", "That video is unavailable (removed or blocked)."),
     ("http error 404", "That video wasn't found (it may have been removed)."),
+    ("http error 403", "The site refused the download (HTTP 403)."),
+    ("not a bot", "YouTube blocked the download (\"confirm you're not a bot\")."),
     ("unable to download webpage", "Couldn't reach the site. Check your internet connection."),
     ("getaddrinfo failed", "Couldn't reach the site. Check your internet connection."),
     ("requested format is not available", "That quality isn't available for this video. Try a lower one or 'best'."),
@@ -284,7 +293,7 @@ def convert(url: str, fmt_id: str, quality: str, output_dir,
         cleanup_partial_files(downloaded, produced, fmt_id, keep=already_there)
         raise
     except DownloadError as e:
-        raise ConversionError(friendly_error(str(e)))
+        raise ConversionError(friendly_error(str(e)), outdated=looks_outdated(str(e)))
 
     emit(Progress("done", 100.0, f"Saved: {final.name}"))
     return final
@@ -312,6 +321,7 @@ class PlaylistResult:
     saved: List[Path] = field(default_factory=list)
     failed: List[Tuple[str, str]] = field(default_factory=list)   # (video title, reason)
     cancelled: bool = False
+    maybe_outdated: bool = False   # a failure looked like yt-dlp needs updating
 
 
 def list_playlist(url: str, ydl_class=None, deno_path=AUTO) -> PlaylistInfo:
@@ -337,7 +347,7 @@ def list_playlist(url: str, ydl_class=None, deno_path=AUTO) -> PlaylistInfo:
             # process=False: just read the list, don't look up every video in it
             info = ydl.extract_info(url, download=False, process=False)
     except DownloadError as e:
-        raise ConversionError(friendly_error(str(e)))
+        raise ConversionError(friendly_error(str(e)), outdated=looks_outdated(str(e)))
 
     info = info or {}
     if info.get("_type") not in ("playlist", "multi_video"):
@@ -402,6 +412,7 @@ def convert_playlist(playlist: PlaylistInfo, fmt_id: str, quality: str, output_d
             break
         except ConversionError as e:
             result.failed.append((item.title, str(e)))
+            result.maybe_outdated = result.maybe_outdated or e.outdated
         except Exception as e:  # one broken video must not stop the rest
             result.failed.append((item.title, f"Something went wrong: {e}"))
 
