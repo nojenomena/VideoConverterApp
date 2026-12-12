@@ -1,0 +1,4 @@
+yt-dlp
+customtkinter>=5.2
+pytest>=8.0
+pyinstaller>=6.0

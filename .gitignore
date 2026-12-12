@@ -1,0 +1,16 @@
+# Python
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# PyInstaller output
+build/
+dist/
+*.spec
+
+# Bundled FFmpeg binaries (too big for Git; each dev copies their own)
+ffmpeg/
+
+# Editor
+.vscode/

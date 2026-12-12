@@ -1,0 +1,15 @@
+{
+  "app_name": "Video Converter",
+  "default_output_dir": "~/Downloads",
+  "default_format": "mp3",
+  "formats": {
+    "mp3":  { "label": "MP3 (audio)",  "kind": "audio", "qualities": ["320k", "256k", "192k", "128k"], "default_quality": "192k" },
+    "m4a":  { "label": "M4A (audio)",  "kind": "audio", "qualities": ["256k", "192k", "128k"],         "default_quality": "192k" },
+    "opus": { "label": "OPUS (audio)", "kind": "audio", "qualities": ["160k", "128k", "96k"],          "default_quality": "128k" },
+    "wav":  { "label": "WAV (audio)",  "kind": "audio", "qualities": ["lossless"],                     "default_quality": "lossless" },
+    "flac": { "label": "FLAC (audio)", "kind": "audio", "qualities": ["lossless"],                     "default_quality": "lossless" },
+    "mp4":  { "label": "MP4 (video)",  "kind": "video", "qualities": ["best", "1080p", "720p", "480p", "360p"], "default_quality": "720p" },
+    "webm": { "label": "WEBM (video)", "kind": "video", "qualities": ["best", "1080p", "720p", "480p", "360p"], "default_quality": "720p" },
+    "mkv":  { "label": "MKV (video)",  "kind": "video", "qualities": ["best", "1080p", "720p", "480p", "360p"], "default_quality": "720p" }
+  }
+}
