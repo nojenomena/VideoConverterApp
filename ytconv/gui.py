@@ -180,10 +180,11 @@ class App(ctk.CTk):
     # ---------- sites (which platform a link is from) ----------
 
     def badge(self, site, size: int):
-        """The site's round badge as a CTkImage (made once, then reused)."""
+        """The site's badge as a CTkImage (made once, then reused). The picture is made at
+        2x so it stays sharp when Windows display scaling is 125% or 150%."""
         key = (site.id, size)
         if key not in self.badges:
-            picture = badge_image(site, size)
+            picture = badge_image(site, size * 2)
             self.badges[key] = ctk.CTkImage(light_image=picture, dark_image=picture, size=(size, size))
         return self.badges[key]
 

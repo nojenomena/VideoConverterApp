@@ -37,7 +37,13 @@ if exist "deno\deno.exe" (
 echo [1/3] Updating yt-dlp...
 "%PY%" -m pip install -U -q --disable-pip-version-check "yt-dlp[default]"
 if errorlevel 1 (
-    echo [!] WARNING: could not update yt-dlp - no internet? Building with the version already installed.
+    echo [!] WARNING: deno\deno.exe not found - building without Deno. Some YouTube videos may fail.
+)
+
+set SITE_ICON_ARGS=
+if exist "assets\platforms\*.png" (
+    set SITE_ICON_ARGS=--add-data "assets\platforms;assets\platforms"
+    echo [i] Using your own site icons from assets\platforms
 )
 set YTDLP_VER=unknown
 for /f "delims=" %%v in ('%PY% -c "import yt_dlp; print(yt_dlp.version.__version__)"') do set YTDLP_VER=%%v
@@ -58,7 +64,7 @@ echo [3/3] Building...
     --add-binary "ffmpeg\ffmpeg.exe;ffmpeg" ^
     --add-binary "ffmpeg\ffprobe.exe;ffmpeg" ^
     --collect-data customtkinter ^
-    %ICON_ARGS% %DENO_ARGS%
+    %ICON_ARGS% %DENO_ARGS% %SITE_ICON_ARGS%
 if errorlevel 1 (
     echo [!] PyInstaller failed - see the messages above.
     exit /b 1

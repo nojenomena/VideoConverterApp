@@ -29,6 +29,20 @@ python -m pytest
 ## Formats and quality presets
 Edit `config.json`. No code changes needed to add or remove a preset.
 
+## Site icons
+The app shows a small badge for each site listed in `config.json` under `platforms`.
+To use your own pictures instead, put PNG files in `assets\platforms\`, named after
+the site's `id`: `youtube.png`, `tiktok.png`, `instagram.png`, `facebook.png`, `x.png`,
+`vimeo.png`, `soundcloud.png`, `twitch.png`, `reddit.png`, `dailymotion.png`,
+`bilibili.png`, `bandcamp.png`, plus `other.png` (any other site yt-dlp supports)
+and `unknown.png`.
+- Square, transparent background, 64x64 or bigger works best. Other shapes are fitted
+  inside the square, not stretched.
+- A missing or broken file just falls back to the drawn badge.
+- Restart the app to see changes. `build.bat` puts the pictures into the .exe.
+- Logos belong to their companies; check each brand's usage rules before you
+  publish them (for example in a public repo).
+
 ## FFmpeg inside the .exe
 The app looks for `ffmpeg\ffmpeg.exe` and `ffmpeg\ffprobe.exe` in its own folder first,
 then on PATH. The `ffmpeg\` folder is git-ignored; each developer copies their own.

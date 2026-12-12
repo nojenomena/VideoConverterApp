@@ -3,12 +3,20 @@
 Featured sites (with their own badge) come from config.json and are matched by the
 link's address, instantly. Any other link is checked against yt-dlp's own list of
 supported sites (about 1,700), in one background thread.
+
+A PNG in assets/platforms/ named after a site's id (youtube.png, other.png, ...)
+replaces that site's drawn badge.
 """
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 from urllib.parse import urlparse
+
+from .paths import resource_dir
+
+ICON_FOLDER = Path("assets") / "platforms"
 
 
 @dataclass(frozen=True)
@@ -179,9 +187,37 @@ def _is_dark(color: str) -> bool:
     return 0.299 * r + 0.587 * g + 0.114 * b < 50
 
 
-def badge_image(platform: Platform, size: int):
-    """A round badge in the platform's colour with its letter (or a globe), as a Pillow image.
-    Drawn 4x bigger and scaled down so the edges are smooth."""
+def icon_file(platform_id: str, folder=None) -> Optional[Path]:
+    """The user's own picture for this site (assets/platforms/<id>.png), if there is one."""
+    folder = Path(folder) if folder is not None else resource_dir() / ICON_FOLDER
+    path = folder / f"{platform_id}.png"
+    return path if path.is_file() else None
+
+
+def _picture_from_file(path: Path, size: int):
+    """The PNG fitted inside a size x size square (not stretched), centred, see-through around it."""
+    from PIL import Image, ImageOps
+    with Image.open(path) as img:
+        fitted = ImageOps.contain(img.convert("RGBA"), (size, size), method=Image.LANCZOS)
+    square = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    square.paste(fitted, ((size - fitted.width) // 2, (size - fitted.height) // 2), fitted)
+    return square
+
+
+def badge_image(platform: Platform, size: int, folder=None):
+    """The site's picture as a size x size Pillow image: the user's own PNG if there is one
+    (see icon_file), otherwise a round badge in the platform's colour with its letter (or a globe).
+    The badge is drawn 4x bigger and scaled down so the edges are smooth."""
+    path = icon_file(platform.id, folder)
+    if path is not None:
+        try:
+            return _picture_from_file(path, size)
+        except Exception:
+            pass                                      # broken file: fall back to the drawn badge
+    return _drawn_badge(platform, size)
+
+
+def _drawn_badge(platform: Platform, size: int):
     from PIL import Image, ImageDraw
     big = size * 4
     img = Image.new("RGBA", (big, big), (0, 0, 0, 0))

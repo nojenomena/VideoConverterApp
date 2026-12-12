@@ -111,10 +111,49 @@ def test_site_checker_delivers_from_the_background():
 
 
 @pytest.mark.parametrize("platform", [PLATFORMS[0], OTHER, UNKNOWN])
-def test_badges_are_round_and_coloured(platform):
-    img = badge_image(platform, 16)
+def test_badges_are_round_and_coloured(platform, tmp_path):
+    img = badge_image(platform, 16, folder=tmp_path)    # empty folder: always the drawn badge
     assert img.size == (16, 16) and img.mode == "RGBA"
     assert img.getpixel((0, 0))[3] == 0              # corner is see-through
     r, g, b, a = img.getpixel((2, 8))                # left edge, inside the circle
     assert a > 200
     assert (r, g, b) == pytest.approx(tuple(int(platform.color[i:i + 2], 16) for i in (1, 3, 5)), abs=40)
+
+
+# ---------- your own site pictures (1q) ----------
+
+from ytconv.platforms import icon_file
+
+
+def _save_png(path, size, color):
+    from PIL import Image
+    Image.new("RGBA", size, color).save(path)
+
+
+def test_own_png_replaces_the_drawn_badge(tmp_path):
+    _save_png(tmp_path / "youtube.png", (64, 64), (0, 200, 0, 255))      # a green square
+    youtube = PLATFORMS[0]
+    assert icon_file("youtube", tmp_path) == tmp_path / "youtube.png"
+    img = badge_image(youtube, 16, folder=tmp_path)
+    assert img.size == (16, 16) and img.mode == "RGBA"
+    assert img.getpixel((0, 0)) == (0, 200, 0, 255)                       # square, so even the corner is filled
+
+
+def test_wide_png_is_fitted_not_stretched(tmp_path):
+    _save_png(tmp_path / "other.png", (100, 50), (200, 0, 0, 255))
+    img = badge_image(OTHER, 20, folder=tmp_path)
+    assert img.size == (20, 20)
+    assert img.getpixel((10, 1))[3] == 0                                  # see-through above it
+    assert img.getpixel((10, 10)) == (200, 0, 0, 255)                     # picture in the middle
+
+
+def test_missing_or_broken_png_falls_back_to_the_badge(tmp_path):
+    (tmp_path / "unknown.png").write_bytes(b"not a picture")
+    assert icon_file("tiktok", tmp_path) is None
+    drawn = badge_image(UNKNOWN, 16, folder=tmp_path)
+    assert drawn.getpixel((0, 0))[3] == 0                                 # round badge, see-through corner
+    assert drawn.getpixel((8, 8))[3] == 255
+
+
+def test_no_icon_folder_is_fine():
+    assert icon_file("youtube", "this/folder/does/not/exist") is None
