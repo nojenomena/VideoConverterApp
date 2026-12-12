@@ -6,6 +6,25 @@
   "audio_cover_art": true,
   "audio_tags": true,
   "queue_previews": true,
+  "platforms": {
+    "strip_label": "Works with:",
+    "more_text": "and 1,000+ more sites",
+    "unsupported_text": "This site may not be supported",
+    "featured": [
+      { "id": "youtube",     "name": "YouTube",     "hosts": ["youtube.com", "youtu.be"],      "color": "#FF0000", "letter": "Y" },
+      { "id": "tiktok",      "name": "TikTok",      "hosts": ["tiktok.com"],                   "color": "#111111", "letter": "T" },
+      { "id": "instagram",   "name": "Instagram",   "hosts": ["instagram.com"],                "color": "#E4405F", "letter": "I" },
+      { "id": "facebook",    "name": "Facebook",    "hosts": ["facebook.com"],                 "color": "#1877F2", "letter": "F" },
+      { "id": "x",           "name": "X/Twitter",   "hosts": ["x.com", "twitter.com"],         "color": "#111111", "letter": "X" },
+      { "id": "vimeo",       "name": "Vimeo",       "hosts": ["vimeo.com"],                    "color": "#1AB7EA", "letter": "V" },
+      { "id": "soundcloud",  "name": "SoundCloud",  "hosts": ["soundcloud.com"],               "color": "#FF5500", "letter": "S" },
+      { "id": "twitch",      "name": "Twitch",      "hosts": ["twitch.tv"],                    "color": "#9146FF", "letter": "T" },
+      { "id": "reddit",      "name": "Reddit",      "hosts": ["reddit.com"],                   "color": "#FF4500", "letter": "R" },
+      { "id": "dailymotion", "name": "Dailymotion", "hosts": ["dailymotion.com", "dai.ly"],    "color": "#0066DC", "letter": "D" },
+      { "id": "bilibili",    "name": "Bilibili",    "hosts": ["bilibili.com"],                 "color": "#00A1D6", "letter": "B" },
+      { "id": "bandcamp",    "name": "Bandcamp",    "hosts": ["bandcamp.com"],                 "color": "#629AA9", "letter": "B" }
+    ]
+  },
   "formats": {
     "mp3":  { "label": "MP3 (audio)",  "kind": "audio", "qualities": ["320k", "256k", "192k", "128k"], "default_quality": "192k" },
     "m4a":  { "label": "M4A (audio)",  "kind": "audio", "qualities": ["256k", "192k", "128k"],         "default_quality": "192k" },
