@@ -1,0 +1,53 @@
+@echo off
+REM Build the Video Converter app into dist\VideoConverter\VideoConverter.exe
+REM Run from the project folder: build.bat
+setlocal
+cd /d "%~dp0"
+
+if not exist "venv\Scripts\python.exe" (
+    echo [!] venv not found. Create it first: py -m venv venv
+    exit /b 1
+)
+set PY=venv\Scripts\python.exe
+
+if not exist "ffmpeg\ffmpeg.exe" (
+    echo [!] ffmpeg\ffmpeg.exe is missing. Copy ffmpeg.exe and ffprobe.exe into the ffmpeg folder.
+    exit /b 1
+)
+if not exist "ffmpeg\ffprobe.exe" (
+    echo [!] ffmpeg\ffprobe.exe is missing. Copy ffmpeg.exe and ffprobe.exe into the ffmpeg folder.
+    exit /b 1
+)
+
+set ICON_ARGS=
+if exist "assets\app.ico" (
+    set ICON_ARGS=--icon "assets\app.ico" --add-data "assets\app.ico;assets"
+) else (
+    echo [i] assets\app.ico not found - building with the default icon.
+)
+
+echo [1/2] Running tests...
+"%PY%" -m pytest -q
+if errorlevel 1 (
+    echo [!] Tests failed - not building.
+    exit /b 1
+)
+
+echo [2/2] Building...
+"%PY%" -m PyInstaller main.py ^
+    --name VideoConverter ^
+    --onedir --windowed --noconfirm --clean ^
+    --add-data "config.json;." ^
+    --add-binary "ffmpeg\ffmpeg.exe;ffmpeg" ^
+    --add-binary "ffmpeg\ffprobe.exe;ffmpeg" ^
+    --collect-data customtkinter ^
+    %ICON_ARGS%
+if errorlevel 1 (
+    echo [!] PyInstaller failed - see the messages above.
+    exit /b 1
+)
+
+echo.
+echo Done: dist\VideoConverter\VideoConverter.exe
+echo To share it, zip the whole dist\VideoConverter folder.
+endlocal

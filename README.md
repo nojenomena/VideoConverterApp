@@ -23,3 +23,21 @@ Edit `config.json`. No code changes needed to add or remove a preset.
 ## FFmpeg inside the .exe
 The app looks for `ffmpeg/ffmpeg.exe` and `ffmpeg/ffprobe.exe` in its own folder first,
 then on PATH. The `ffmpeg/` folder is git-ignored; each developer copies their own.
+
+## Build the .exe
+One-time setup:
+1. Put the app icon at `assets\app.ico`.
+2. Copy FFmpeg into the project (the `ffmpeg\` folder is git-ignored):
+```powershell
+New-Item -ItemType Directory -Force ffmpeg | Out-Null
+foreach ($t in "ffmpeg", "ffprobe") {
+    $p = (Get-Command $t).Source; $i = Get-Item $p
+    if ($i.LinkType) { $p = $i.Target }
+    Copy-Item $p ffmpeg\ -Force
+}
+```
+Then build (runs the tests first):
+```powershell
+.\build.bat
+```
+Output: `dist\VideoConverter\VideoConverter.exe`. Share it by zipping the whole `dist\VideoConverter` folder.

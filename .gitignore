@@ -14,3 +14,6 @@ ffmpeg/
 
 # Editor
 .vscode/
+
+# Manual download tests
+test_output/

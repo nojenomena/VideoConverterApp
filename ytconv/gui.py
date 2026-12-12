@@ -9,6 +9,7 @@ import customtkinter as ctk
 
 from .config import ConfigError, load_config
 from .converter import ConversionError, Progress, convert
+from .paths import icon_path
 from .gui_logic import (
     ProgressTracker,
     format_id_from_label,
@@ -32,6 +33,10 @@ class App(ctk.CTk):
         self.last_folder = None
 
         self.title(cfg.get("app_name", "Video Converter"))
+        icon = icon_path()
+        if icon:
+            # CustomTkinter sets its own icon shortly after start, so set ours just after that.
+            self.after(250, lambda: self.iconbitmap(str(icon)))
         self.geometry("580x360")
         self.minsize(480, 360)
         self.grid_columnconfigure(1, weight=1)
