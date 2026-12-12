@@ -17,3 +17,6 @@ ffmpeg/
 
 # Manual download tests
 test_output/
+
+# Bundled Deno (too big for Git; each dev copies their own)
+deno/

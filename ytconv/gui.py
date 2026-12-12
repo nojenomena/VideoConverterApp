@@ -32,7 +32,7 @@ class App(ctk.CTk):
         self.tracker = None
         self.last_folder = None
 
-        self.title(cfg.get("app_name", "Video Converter"))
+        self.title(cfg.get("app_name", "Video Converter By Noje"))
         icon = icon_path()
         if icon:
             # CustomTkinter sets its own icon shortly after start, so set ours just after that.

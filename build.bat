@@ -26,6 +26,13 @@ if exist "assets\app.ico" (
     echo [i] assets\app.ico not found - building with the default icon.
 )
 
+set DENO_ARGS=
+if exist "deno\deno.exe" (
+    set DENO_ARGS=--add-binary "deno\deno.exe;deno"
+) else (
+    echo [!] WARNING: deno\deno.exe not found - building without Deno. Some YouTube videos may fail.
+)
+
 echo [1/2] Running tests...
 "%PY%" -m pytest -q
 if errorlevel 1 (
@@ -41,7 +48,7 @@ echo [2/2] Building...
     --add-binary "ffmpeg\ffmpeg.exe;ffmpeg" ^
     --add-binary "ffmpeg\ffprobe.exe;ffmpeg" ^
     --collect-data customtkinter ^
-    %ICON_ARGS%
+    %ICON_ARGS% %DENO_ARGS%
 if errorlevel 1 (
     echo [!] PyInstaller failed - see the messages above.
     exit /b 1

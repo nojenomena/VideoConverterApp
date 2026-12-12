@@ -105,7 +105,8 @@ def reset_fake():
 
 def run(tmp_path, **kw):
     args = dict(url="https://youtu.be/abc", fmt_id="mp3", quality="192k",
-                output_dir=tmp_path / "out", cfg=CFG, ffmpeg_dir=FFMPEG, ydl_class=FakeYDL)
+                output_dir=tmp_path / "out", cfg=CFG, ffmpeg_dir=FFMPEG, ydl_class=FakeYDL,
+                deno_path=None)
     args.update(kw)
     return convert(**args)
 
@@ -176,3 +177,25 @@ def test_missing_ffmpeg_becomes_conversion_error(tmp_path, monkeypatch):
 ])
 def test_friendly_error(raw, expected):
     assert expected in friendly_error(raw)
+
+
+# ---------- Deno ----------
+
+def test_deno_path_is_passed_to_ytdlp(tmp_path):
+    deno = Path("C:/app/deno/deno.exe")
+    o = build_ydl_options("mp3", "192k", CFG, tmp_path, FFMPEG, deno_path=deno)
+    assert o["js_runtimes"] == {"deno": {"path": str(deno)}}
+
+
+def test_no_deno_leaves_ytdlp_default(tmp_path):
+    assert "js_runtimes" not in opts_for("mp3", "192k", tmp_path)
+    run(tmp_path, deno_path=None)
+    assert "js_runtimes" not in FakeYDL.last_opts
+
+
+def test_convert_finds_deno_automatically(tmp_path, monkeypatch):
+    from ytconv import converter
+    deno = tmp_path / "deno.exe"
+    monkeypatch.setattr(converter, "find_deno", lambda: deno)
+    run(tmp_path, deno_path="auto")
+    assert FakeYDL.last_opts["js_runtimes"]["deno"]["path"] == str(deno)

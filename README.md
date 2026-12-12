@@ -41,3 +41,14 @@ Then build (runs the tests first):
 .\build.bat
 ```
 Output: `dist\VideoConverter\VideoConverter.exe`. Share it by zipping the whole `dist\VideoConverter` folder.
+
+## Deno inside the .exe
+yt-dlp uses Deno (a JavaScript runtime) to unlock YouTube's video streams.
+The app looks for `deno/deno.exe` in its own folder first, then on PATH. It's optional:
+without it the app still runs, but some YouTube videos or qualities may fail.
+One-time setup (Command Prompt, from the project folder):
+```bat
+winget install DenoLand.Deno
+mkdir deno
+for /f "delims=" %p in ('where deno') do copy /Y "%p" deno\
+```

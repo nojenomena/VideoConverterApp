@@ -9,9 +9,11 @@ from typing import Callable, Optional
 
 from .config import load_config
 from .ffmpeg_locator import FFmpegNotFoundError, find_ffmpeg_dir
+from .js_runtime import find_deno
 
 LOSSLESS = "lossless"
 BEST = "best"
+AUTO = "auto"  # deno_path default: look for Deno automatically
 
 
 class ConversionError(Exception):
@@ -61,7 +63,8 @@ def _video_options(fmt_id: str, quality: str) -> dict:
 
 
 def build_ydl_options(fmt_id: str, quality: str, cfg: dict, output_dir: Path,
-                      ffmpeg_dir: Path, progress_hook=None, postprocessor_hook=None) -> dict:
+                      ffmpeg_dir: Path, progress_hook=None, postprocessor_hook=None,
+                      deno_path: Optional[Path] = None) -> dict:
     fmt = cfg["formats"][fmt_id]
     opts = {
         "outtmpl": str(Path(output_dir) / "%(title)s.%(ext)s"),
@@ -74,6 +77,9 @@ def build_ydl_options(fmt_id: str, quality: str, cfg: dict, output_dir: Path,
         "progress_hooks": [progress_hook] if progress_hook else [],
         "postprocessor_hooks": [postprocessor_hook] if postprocessor_hook else [],
     }
+    if deno_path:
+        # Tell yt-dlp exactly which Deno to use (the bundled one inside the .exe).
+        opts["js_runtimes"] = {"deno": {"path": str(deno_path)}}
     if fmt["kind"] == "audio":
         opts.update(_audio_options(fmt_id, quality))
     else:
@@ -142,7 +148,7 @@ def _final_path(info: dict, ydl, fmt_id: str) -> Path:
 def convert(url: str, fmt_id: str, quality: str, output_dir,
             on_progress: Optional[ProgressCallback] = None,
             cfg: Optional[dict] = None, ffmpeg_dir: Optional[Path] = None,
-            ydl_class=None) -> Path:
+            ydl_class=None, deno_path=AUTO) -> Path:
     """Download `url` and convert it to `fmt_id` at `quality`. Returns the finished file's path.
 
     Raises ConversionError with a user-friendly message on any expected failure.
@@ -169,12 +175,16 @@ def convert(url: str, fmt_id: str, quality: str, output_dir,
         except FFmpegNotFoundError as e:
             raise ConversionError(str(e))
 
+    if deno_path == AUTO:
+        deno_path = find_deno()  # None is fine: yt-dlp falls back to its default
+
     if ydl_class is None:
         from yt_dlp import YoutubeDL as ydl_class
     from yt_dlp.utils import DownloadError
 
     emit, progress_hook, pp_hook = _make_hooks(on_progress)
-    opts = build_ydl_options(fmt_id, quality, cfg, output_dir, ffmpeg_dir, progress_hook, pp_hook)
+    opts = build_ydl_options(fmt_id, quality, cfg, output_dir, ffmpeg_dir, progress_hook, pp_hook,
+                             deno_path=deno_path)
 
     emit(Progress("downloading", 0.0, "Starting..."))
     try:
