@@ -3,9 +3,10 @@
 The window (part 1c) calls convert() from a background thread and passes an
 on_progress callback to update its progress bar.
 """
+import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Set
 
 from .config import load_config
 from .ffmpeg_locator import FFmpegNotFoundError, find_ffmpeg_dir
@@ -18,6 +19,10 @@ AUTO = "auto"  # deno_path default: look for Deno automatically
 
 class ConversionError(Exception):
     """A problem the user should see as a plain message (bad link, private video...)."""
+
+
+class ConversionCancelled(Exception):
+    """The user pressed Cancel. Partial files have already been deleted."""
 
 
 @dataclass
@@ -50,6 +55,9 @@ def _video_format_selector(fmt_id: str, quality: str) -> str:
     else:
         preferred = None
     fallback = f"bestvideo{limit}+bestaudio/best{limit}"
+    if limit:
+        # Last resort for sites that don't report video height: take what's there.
+        fallback += "/best"
     return f"{preferred}/{fallback}" if preferred else fallback
 
 
@@ -89,13 +97,29 @@ def build_ydl_options(fmt_id: str, quality: str, cfg: dict, output_dir: Path,
 
 # ---------- progress ----------
 
-def _make_hooks(on_progress: Optional[ProgressCallback]):
+def _make_hooks(on_progress: Optional[ProgressCallback],
+                cancel_event: Optional[threading.Event] = None,
+                downloaded: Optional[Set[str]] = None,
+                produced: Optional[Set[str]] = None):
+    """yt-dlp calls these hooks while it works. They report progress, remember which
+    files were written (for cleanup), and stop the work when Cancel was pressed."""
+    downloaded = downloaded if downloaded is not None else set()
+    produced = produced if produced is not None else set()
+
     def emit(p: Progress):
         if on_progress:
             on_progress(p)
 
+    def check_cancel():
+        if cancel_event is not None and cancel_event.is_set():
+            raise ConversionCancelled()
+
     def progress_hook(d: dict):
         status = d.get("status")
+        for key in ("filename", "tmpfilename"):
+            if status == "downloading" and d.get(key):
+                downloaded.add(d[key])
+        check_cancel()
         if status == "downloading":
             total = d.get("total_bytes") or d.get("total_bytes_estimate")
             done = d.get("downloaded_bytes") or 0
@@ -105,6 +129,10 @@ def _make_hooks(on_progress: Optional[ProgressCallback]):
             emit(Progress("downloading", 100.0, "Download finished"))
 
     def postprocessor_hook(d: dict):
+        path = (d.get("info_dict") or {}).get("filepath")
+        if path:
+            produced.add(path)
+        check_cancel()  # before FFmpeg starts, or right after it finishes
         if d.get("status") == "started":
             emit(Progress("converting", None, "Converting..."))
 
@@ -136,6 +164,34 @@ def friendly_error(raw: str) -> str:
     return f"Something went wrong: {text}"
 
 
+# ---------- cleanup after cancel ----------
+
+def _leftovers(path: str, fmt_id: str) -> Set[Path]:
+    """Every file a cancelled run may have left for this path."""
+    p = Path(path)
+    return {
+        p,
+        p.with_name(p.name + ".part"),        # unfinished download
+        p.with_name(p.name + ".ytdl"),        # yt-dlp resume info
+        p.with_suffix("." + fmt_id),           # converted / merged output
+        p.with_name(p.stem + ".temp" + p.suffix),  # FFmpeg temp file
+    }
+
+
+def cleanup_partial_files(downloaded: Set[str], produced: Set[str], fmt_id: str) -> None:
+    """Delete what this run wrote. Does nothing if nothing was downloaded in this run,
+    so a file that was already in the folder is never touched."""
+    if not downloaded:
+        return
+    for path in downloaded | produced:
+        for leftover in _leftovers(path, fmt_id):
+            try:
+                if leftover.is_file():
+                    leftover.unlink()
+            except OSError:
+                pass  # in use or already gone: nothing more we can do
+
+
 # ---------- main entry ----------
 
 def _final_path(info: dict, ydl, fmt_id: str) -> Path:
@@ -148,10 +204,12 @@ def _final_path(info: dict, ydl, fmt_id: str) -> Path:
 def convert(url: str, fmt_id: str, quality: str, output_dir,
             on_progress: Optional[ProgressCallback] = None,
             cfg: Optional[dict] = None, ffmpeg_dir: Optional[Path] = None,
-            ydl_class=None, deno_path=AUTO) -> Path:
+            ydl_class=None, deno_path=AUTO,
+            cancel_event: Optional[threading.Event] = None) -> Path:
     """Download `url` and convert it to `fmt_id` at `quality`. Returns the finished file's path.
 
-    Raises ConversionError with a user-friendly message on any expected failure.
+    Raises ConversionError with a user-friendly message on any expected failure,
+    or ConversionCancelled if `cancel_event` is set while it works.
     """
     url = (url or "").strip()
     if not url:
@@ -182,7 +240,9 @@ def convert(url: str, fmt_id: str, quality: str, output_dir,
         from yt_dlp import YoutubeDL as ydl_class
     from yt_dlp.utils import DownloadError
 
-    emit, progress_hook, pp_hook = _make_hooks(on_progress)
+    downloaded: Set[str] = set()
+    produced: Set[str] = set()
+    emit, progress_hook, pp_hook = _make_hooks(on_progress, cancel_event, downloaded, produced)
     opts = build_ydl_options(fmt_id, quality, cfg, output_dir, ffmpeg_dir, progress_hook, pp_hook,
                              deno_path=deno_path)
 
@@ -191,6 +251,9 @@ def convert(url: str, fmt_id: str, quality: str, output_dir,
         with ydl_class(opts) as ydl:
             info = ydl.extract_info(url, download=True)
             final = _final_path(info, ydl, fmt_id)
+    except ConversionCancelled:
+        cleanup_partial_files(downloaded, produced, fmt_id)
+        raise
     except DownloadError as e:
         raise ConversionError(friendly_error(str(e)))
 

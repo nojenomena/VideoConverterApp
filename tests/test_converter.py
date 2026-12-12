@@ -38,7 +38,7 @@ def test_lossless_has_no_bitrate(tmp_path):
 def test_mp4_720p(tmp_path):
     o = opts_for("mp4", "720p", tmp_path)
     assert o["format"].startswith("bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/")
-    assert o["format"].endswith("best[height<=720]")
+    assert o["format"].endswith("best[height<=720]/best")
     assert o["merge_output_format"] == "mp4"
     assert o["postprocessors"][0]["preferedformat"] == "mp4"
 
@@ -199,3 +199,69 @@ def test_convert_finds_deno_automatically(tmp_path, monkeypatch):
     monkeypatch.setattr(converter, "find_deno", lambda: deno)
     run(tmp_path, deno_path="auto")
     assert FakeYDL.last_opts["js_runtimes"]["deno"]["path"] == str(deno)
+
+
+# ---------- Cancel ----------
+
+import threading
+
+from ytconv.converter import ConversionCancelled, cleanup_partial_files
+
+
+class PartialYDL(FakeYDL):
+    """Writes a half-finished download, reports it, then reports progress (where cancel is checked)."""
+    def extract_info(self, url, download=True):
+        out = Path(self.opts["outtmpl"]).parent
+        final, part = out / "My Song.webm", out / "My Song.webm.part"
+        part.write_text("half")
+        for hook in self.opts["progress_hooks"]:
+            hook({"status": "downloading", "filename": str(final), "tmpfilename": str(part),
+                  "downloaded_bytes": 50, "total_bytes": 100})
+        final.write_text("whole")
+        for hook in self.opts["postprocessor_hooks"]:
+            hook({"status": "started", "info_dict": {"filepath": str(final)}})
+        (out / "My Song.mp3").write_text("converted")
+        for hook in self.opts["postprocessor_hooks"]:
+            hook({"status": "finished", "info_dict": {"filepath": str(final)}})
+        return {"requested_downloads": [{"filepath": str(out / "My Song.mp3")}]}
+
+
+def test_cancel_during_download_stops_and_cleans_up(tmp_path):
+    event = threading.Event()
+    event.set()
+    with pytest.raises(ConversionCancelled):
+        run(tmp_path, ydl_class=PartialYDL, cancel_event=event)
+    assert list((tmp_path / "out").iterdir()) == []
+
+
+def test_cancel_during_converting_cleans_up_converted_file(tmp_path):
+    event = threading.Event()
+
+    def press_cancel_when_converting(p):
+        if p.stage == "converting":
+            event.set()
+
+    with pytest.raises(ConversionCancelled):
+        run(tmp_path, ydl_class=PartialYDL, cancel_event=event, on_progress=press_cancel_when_converting)
+    assert list((tmp_path / "out").iterdir()) == []
+
+
+def test_no_cancel_keeps_result(tmp_path):
+    result = run(tmp_path, ydl_class=PartialYDL, cancel_event=threading.Event())
+    assert result.name == "My Song.mp3" and result.is_file()
+
+
+def test_cleanup_never_touches_files_when_nothing_was_downloaded(tmp_path):
+    existing = tmp_path / "Old Song.mp3"
+    existing.write_text("keep me")
+    cleanup_partial_files(set(), {str(existing)}, "mp3")
+    assert existing.is_file()
+
+
+def test_cleanup_removes_part_ytdl_and_converted_output(tmp_path):
+    base = tmp_path / "Clip.f137.mp4"
+    for name in ("Clip.f137.mp4.part", "Clip.f137.mp4.ytdl", "Clip.f137.mkv"):
+        (tmp_path / name).write_text("x")
+    (tmp_path / "Unrelated.mp3").write_text("keep")
+    cleanup_partial_files({str(base)}, set(), "mkv")
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["Unrelated.mp3"]

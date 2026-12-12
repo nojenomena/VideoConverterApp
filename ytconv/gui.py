@@ -8,7 +8,7 @@ from tkinter import TclError, filedialog, messagebox
 import customtkinter as ctk
 
 from .config import ConfigError, load_config
-from .converter import ConversionError, Progress, convert
+from .converter import ConversionCancelled, ConversionError, Progress, convert
 from .paths import icon_path
 from .gui_logic import (
     ProgressTracker,
@@ -22,6 +22,7 @@ POLL_MS = 100                      # how often the window checks for progress me
 NORMAL = ("gray10", "gray90")      # (light mode, dark mode) text colour
 ERROR = "#d9534f"
 SUCCESS = "#2e9d5b"
+CANCEL_COLORS = ("#c0392b", "#962d22")   # Cancel button: normal, hover
 
 
 class App(ctk.CTk):
@@ -31,6 +32,9 @@ class App(ctk.CTk):
         self.events: "queue.Queue" = queue.Queue()   # worker thread -> window
         self.tracker = None
         self.last_folder = None
+        self.running = False
+        self.cancel_event = None       # set by the Cancel button, checked by the converter
+        self.converting_now = False
 
         self.title(cfg.get("app_name", "Video Converter By Noje"))
         icon = icon_path()
@@ -73,8 +77,9 @@ class App(ctk.CTk):
         self.browse_btn.grid(row=3, column=2, **pad)
 
         # Row 4: convert
-        self.convert_btn = ctk.CTkButton(self, text="Convert", height=36, command=self.start_convert)
+        self.convert_btn = ctk.CTkButton(self, text="Convert", height=36, command=self.on_convert_click)
         self.convert_btn.grid(row=4, column=0, columnspan=3, sticky="ew", padx=12, pady=(12, 6))
+        self.convert_colors = (self.convert_btn.cget("fg_color"), self.convert_btn.cget("hover_color"))
 
         # Row 5-6: progress bar and status
         self.bar = ctk.CTkProgressBar(self, mode="determinate")
@@ -121,11 +126,18 @@ class App(ctk.CTk):
         self.status.configure(text=text, text_color=color)
 
     def set_busy(self, busy: bool):
+        """Lock the inputs while working; the Convert button becomes Cancel."""
+        self.running = busy
         state = "disabled" if busy else "normal"
         for widget in (self.url_entry, self.paste_btn, self.format_menu, self.quality_menu,
-                       self.folder_entry, self.browse_btn, self.convert_btn):
+                       self.folder_entry, self.browse_btn):
             widget.configure(state=state)
-        self.convert_btn.configure(text="Working..." if busy else "Convert")
+        if busy:
+            self.convert_btn.configure(text="Cancel", state="normal",
+                                       fg_color=CANCEL_COLORS[0], hover_color=CANCEL_COLORS[1])
+        else:
+            self.convert_btn.configure(text="Convert", state="normal",
+                                       fg_color=self.convert_colors[0], hover_color=self.convert_colors[1])
 
     def show_bar(self, value: float, moving: bool):
         if moving:
@@ -140,6 +152,21 @@ class App(ctk.CTk):
 
     # ---------- conversion (runs on a background thread) ----------
 
+    def on_convert_click(self):
+        """One button: Convert when idle, Cancel while working."""
+        if self.running:
+            self.request_cancel()
+        else:
+            self.start_convert()
+
+    def request_cancel(self):
+        if self.cancel_event is None or self.cancel_event.is_set():
+            return
+        self.cancel_event.set()
+        self.convert_btn.configure(text="Cancelling...", state="disabled")
+        # The converter only notices the cancel between steps; FFmpeg can't be interrupted.
+        self.set_status("Cancelling after this step..." if self.converting_now else "Cancelling...")
+
     def start_convert(self):
         url = self.url_entry.get().strip()
         if not url:
@@ -150,18 +177,24 @@ class App(ctk.CTk):
         folder = self.folder_var.get().strip() or self.cfg["default_output_dir"]
 
         self.tracker = ProgressTracker(self.cfg["formats"][fmt_id]["kind"])
+        self.cancel_event = threading.Event()
+        self.converting_now = False
         self.open_btn.grid_remove()
         self.set_busy(True)
         self.show_bar(0, moving=False)
         self.set_status("Starting...")
 
-        threading.Thread(target=self.worker, args=(url, fmt_id, quality, folder), daemon=True).start()
+        threading.Thread(target=self.worker, args=(url, fmt_id, quality, folder, self.cancel_event),
+                         daemon=True).start()
 
-    def worker(self, url, fmt_id, quality, folder):
+    def worker(self, url, fmt_id, quality, folder, cancel_event):
         """Background thread: never touch widgets here, only put messages on the queue."""
         try:
-            path = convert(url, fmt_id, quality, folder, on_progress=self.events.put, cfg=self.cfg)
+            path = convert(url, fmt_id, quality, folder, on_progress=self.events.put, cfg=self.cfg,
+                           cancel_event=cancel_event)
             self.events.put(("ok", path))
+        except ConversionCancelled:
+            self.events.put(("cancelled", None))
         except ConversionError as e:
             self.events.put(("error", str(e)))
         except Exception as e:  # anything unexpected still reaches the user
@@ -179,8 +212,10 @@ class App(ctk.CTk):
     def handle_event(self, event):
         if isinstance(event, Progress):
             value, text, moving = self.tracker.update(event)
+            self.converting_now = moving
             self.show_bar(value, moving)
-            self.set_status(text)
+            if not self.cancel_event.is_set():  # keep "Cancelling..." on screen once pressed
+                self.set_status(text)
             return
 
         kind, payload = event
@@ -190,6 +225,9 @@ class App(ctk.CTk):
             self.last_folder = str(Path(payload).parent)
             self.set_status(f"Done! Saved: {Path(payload).name}", SUCCESS)
             self.open_btn.grid()
+        elif kind == "cancelled":
+            self.show_bar(0, moving=False)
+            self.set_status("Cancelled. Partial files were deleted.")
         else:
             self.show_bar(0, moving=False)
             self.set_status(payload, ERROR)
