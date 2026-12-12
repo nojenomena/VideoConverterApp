@@ -1,6 +1,7 @@
 @echo off
 REM Build the Video Converter app into dist\VideoConverter\VideoConverter.exe
 REM Run from the project folder: build.bat
+REM Every build first updates yt-dlp, so the exe ships with the newest one.
 setlocal
 cd /d "%~dp0"
 
@@ -33,14 +34,23 @@ if exist "deno\deno.exe" (
     echo [!] WARNING: deno\deno.exe not found - building without Deno. Some YouTube videos may fail.
 )
 
-echo [1/2] Running tests...
+echo [1/3] Updating yt-dlp...
+"%PY%" -m pip install -U -q --disable-pip-version-check "yt-dlp[default]"
+if errorlevel 1 (
+    echo [!] WARNING: could not update yt-dlp - no internet? Building with the version already installed.
+)
+set YTDLP_VER=unknown
+for /f "delims=" %%v in ('%PY% -c "import yt_dlp; print(yt_dlp.version.__version__)"') do set YTDLP_VER=%%v
+echo [i] yt-dlp version going into the exe: %YTDLP_VER%
+
+echo [2/3] Running tests...
 "%PY%" -m pytest -q
 if errorlevel 1 (
     echo [!] Tests failed - not building.
     exit /b 1
 )
 
-echo [2/2] Building...
+echo [3/3] Building...
 "%PY%" -m PyInstaller main.py ^
     --name VideoConverter ^
     --onedir --windowed --noconfirm --clean ^
@@ -55,6 +65,6 @@ if errorlevel 1 (
 )
 
 echo.
-echo Done: dist\VideoConverter\VideoConverter.exe
+echo Done: dist\VideoConverter\VideoConverter.exe  (yt-dlp %YTDLP_VER%)
 echo To share it, zip the whole dist\VideoConverter folder.
 endlocal
