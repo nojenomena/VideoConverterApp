@@ -1,0 +1,72 @@
+"""The window's logic, kept free of widgets so it can be unit-tested."""
+from typing import List, Tuple
+
+from .converter import Progress
+
+
+def format_labels(cfg: dict) -> List[str]:
+    """Dropdown text for every format, in config order: ['MP3 (audio)', ...]."""
+    return [fmt["label"] for fmt in cfg["formats"].values()]
+
+
+def format_id_from_label(cfg: dict, label: str) -> str:
+    for fmt_id, fmt in cfg["formats"].items():
+        if fmt["label"] == label:
+            return fmt_id
+    raise KeyError(label)
+
+
+def label_for(cfg: dict, fmt_id: str) -> str:
+    return cfg["formats"][fmt_id]["label"]
+
+
+def quality_choices(cfg: dict, fmt_id: str) -> Tuple[List[str], str]:
+    """(list of qualities, the default one) for the chosen format."""
+    fmt = cfg["formats"][fmt_id]
+    return list(fmt["qualities"]), fmt["default_quality"]
+
+
+class ProgressTracker:
+    """Turns converter Progress events into one smooth progress bar.
+
+    The bar is split like this:
+      audio: download 0-90%, converting 90-100%
+      video: first stream 0-45%, second stream 45-90%, converting/merging 90-100%
+    (Video downloads the picture and the sound as two separate files.)
+    """
+    DOWNLOAD_SHARE = 0.9
+
+    def __init__(self, kind: str):
+        self.passes = 2 if kind == "video" else 1
+        self.current_pass = 0
+        self.value = 0.0
+        self._pass_finished = False
+
+    def update(self, p: Progress) -> Tuple[float, str, bool]:
+        """Returns (bar value 0-1, status text, busy) where busy means 'show the moving bar'."""
+        if p.stage == "done":
+            self.value = 1.0
+            return self.value, p.message, False
+
+        if p.stage == "converting":
+            self.value = max(self.value, self.DOWNLOAD_SHARE)
+            return self.value, "Converting... (this can take a moment)", True
+
+        # downloading
+        if p.message == "Starting...":
+            return self.value, "Starting...", False
+        if self._pass_finished and p.percent is not None and p.percent < 100:
+            # a new stream started after the previous one finished
+            self.current_pass = min(self.current_pass + 1, self.passes - 1)
+            self._pass_finished = False
+        if p.percent is not None and p.percent >= 100 and p.message == "Download finished":
+            self._pass_finished = True
+
+        if p.percent is None:
+            return self.value, "Downloading...", False
+
+        share = self.DOWNLOAD_SHARE / self.passes
+        new_value = share * self.current_pass + share * (p.percent / 100.0)
+        self.value = max(self.value, new_value)  # never move backwards
+        part = f" (part {self.current_pass + 1} of {self.passes})" if self.passes > 1 else ""
+        return self.value, f"Downloading{part}... {p.percent:.0f}%", False

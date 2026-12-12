@@ -1,0 +1,201 @@
+"""The app window (CustomTkinter)."""
+import os
+import queue
+import threading
+from pathlib import Path
+from tkinter import TclError, filedialog, messagebox
+
+import customtkinter as ctk
+
+from .config import ConfigError, load_config
+from .converter import ConversionError, Progress, convert
+from .gui_logic import (
+    ProgressTracker,
+    format_id_from_label,
+    format_labels,
+    label_for,
+    quality_choices,
+)
+
+POLL_MS = 100                      # how often the window checks for progress messages
+NORMAL = ("gray10", "gray90")      # (light mode, dark mode) text colour
+ERROR = "#d9534f"
+SUCCESS = "#2e9d5b"
+
+
+class App(ctk.CTk):
+    def __init__(self, cfg: dict):
+        super().__init__()
+        self.cfg = cfg
+        self.events: "queue.Queue" = queue.Queue()   # worker thread -> window
+        self.tracker = None
+        self.last_folder = None
+
+        self.title(cfg.get("app_name", "Video Converter"))
+        self.geometry("580x360")
+        self.minsize(480, 360)
+        self.grid_columnconfigure(1, weight=1)
+
+        pad = {"padx": 12, "pady": 6}
+
+        # Row 0: link
+        ctk.CTkLabel(self, text="Video link").grid(row=0, column=0, sticky="w", **pad)
+        self.url_entry = ctk.CTkEntry(self, placeholder_text="https://www.youtube.com/watch?v=...")
+        self.url_entry.grid(row=0, column=1, sticky="ew", **pad)
+        self.paste_btn = ctk.CTkButton(self, text="Paste", width=80, command=self.paste_link)
+        self.paste_btn.grid(row=0, column=2, **pad)
+
+        # Row 1: format
+        ctk.CTkLabel(self, text="Format").grid(row=1, column=0, sticky="w", **pad)
+        self.format_var = ctk.StringVar(value=label_for(cfg, cfg["default_format"]))
+        self.format_menu = ctk.CTkOptionMenu(
+            self, values=format_labels(cfg), variable=self.format_var, command=self.on_format_change
+        )
+        self.format_menu.grid(row=1, column=1, sticky="w", **pad)
+
+        # Row 2: quality (its choices depend on the format)
+        ctk.CTkLabel(self, text="Quality").grid(row=2, column=0, sticky="w", **pad)
+        self.quality_var = ctk.StringVar()
+        self.quality_menu = ctk.CTkOptionMenu(self, values=["-"], variable=self.quality_var)
+        self.quality_menu.grid(row=2, column=1, sticky="w", **pad)
+
+        # Row 3: output folder
+        ctk.CTkLabel(self, text="Save to").grid(row=3, column=0, sticky="w", **pad)
+        self.folder_var = ctk.StringVar(value=cfg["default_output_dir"])
+        self.folder_entry = ctk.CTkEntry(self, textvariable=self.folder_var)
+        self.folder_entry.grid(row=3, column=1, sticky="ew", **pad)
+        self.browse_btn = ctk.CTkButton(self, text="Browse", width=80, command=self.pick_folder)
+        self.browse_btn.grid(row=3, column=2, **pad)
+
+        # Row 4: convert
+        self.convert_btn = ctk.CTkButton(self, text="Convert", height=36, command=self.start_convert)
+        self.convert_btn.grid(row=4, column=0, columnspan=3, sticky="ew", padx=12, pady=(12, 6))
+
+        # Row 5-6: progress bar and status
+        self.bar = ctk.CTkProgressBar(self, mode="determinate")
+        self.bar.set(0)
+        self.bar.grid(row=5, column=0, columnspan=3, sticky="ew", **pad)
+        self.status = ctk.CTkLabel(self, text="Paste a link, pick a format, then press Convert.",
+                                   text_color=NORMAL, wraplength=540, justify="left")
+        self.status.grid(row=6, column=0, columnspan=3, sticky="w", **pad)
+
+        # Row 7: open folder (only shown after a successful conversion)
+        self.open_btn = ctk.CTkButton(self, text="Open folder", width=120, command=self.open_folder)
+        self.open_btn.grid(row=7, column=0, columnspan=3, pady=(0, 12))
+        self.open_btn.grid_remove()  # hidden; grid() brings it back in the same spot
+
+        self.on_format_change(self.format_var.get())
+        self.after(POLL_MS, self.poll_events)
+
+    # ---------- simple actions ----------
+
+    def paste_link(self):
+        try:
+            text = self.clipboard_get().strip()
+        except TclError:
+            return  # clipboard empty or not text
+        self.url_entry.delete(0, "end")
+        self.url_entry.insert(0, text)
+
+    def on_format_change(self, label: str):
+        fmt_id = format_id_from_label(self.cfg, label)
+        qualities, default = quality_choices(self.cfg, fmt_id)
+        self.quality_menu.configure(values=qualities)
+        self.quality_var.set(default)
+
+    def pick_folder(self):
+        chosen = filedialog.askdirectory(initialdir=self.folder_var.get() or None)
+        if chosen:
+            self.folder_var.set(chosen)
+
+    def open_folder(self):
+        if self.last_folder and hasattr(os, "startfile"):  # os.startfile is Windows-only
+            os.startfile(self.last_folder)
+
+    def set_status(self, text: str, color=NORMAL):
+        self.status.configure(text=text, text_color=color)
+
+    def set_busy(self, busy: bool):
+        state = "disabled" if busy else "normal"
+        for widget in (self.url_entry, self.paste_btn, self.format_menu, self.quality_menu,
+                       self.folder_entry, self.browse_btn, self.convert_btn):
+            widget.configure(state=state)
+        self.convert_btn.configure(text="Working..." if busy else "Convert")
+
+    def show_bar(self, value: float, moving: bool):
+        if moving:
+            if self.bar.cget("mode") != "indeterminate":
+                self.bar.configure(mode="indeterminate")
+                self.bar.start()
+        else:
+            if self.bar.cget("mode") != "determinate":
+                self.bar.stop()
+                self.bar.configure(mode="determinate")
+            self.bar.set(value)
+
+    # ---------- conversion (runs on a background thread) ----------
+
+    def start_convert(self):
+        url = self.url_entry.get().strip()
+        if not url:
+            self.set_status("Paste a video link first.", ERROR)
+            return
+        fmt_id = format_id_from_label(self.cfg, self.format_var.get())
+        quality = self.quality_var.get()
+        folder = self.folder_var.get().strip() or self.cfg["default_output_dir"]
+
+        self.tracker = ProgressTracker(self.cfg["formats"][fmt_id]["kind"])
+        self.open_btn.grid_remove()
+        self.set_busy(True)
+        self.show_bar(0, moving=False)
+        self.set_status("Starting...")
+
+        threading.Thread(target=self.worker, args=(url, fmt_id, quality, folder), daemon=True).start()
+
+    def worker(self, url, fmt_id, quality, folder):
+        """Background thread: never touch widgets here, only put messages on the queue."""
+        try:
+            path = convert(url, fmt_id, quality, folder, on_progress=self.events.put, cfg=self.cfg)
+            self.events.put(("ok", path))
+        except ConversionError as e:
+            self.events.put(("error", str(e)))
+        except Exception as e:  # anything unexpected still reaches the user
+            self.events.put(("error", f"Unexpected error: {e}"))
+
+    def poll_events(self):
+        """Main thread: apply every message the worker has sent, then check again soon."""
+        try:
+            while True:
+                self.handle_event(self.events.get_nowait())
+        except queue.Empty:
+            pass
+        self.after(POLL_MS, self.poll_events)
+
+    def handle_event(self, event):
+        if isinstance(event, Progress):
+            value, text, moving = self.tracker.update(event)
+            self.show_bar(value, moving)
+            self.set_status(text)
+            return
+
+        kind, payload = event
+        self.set_busy(False)
+        if kind == "ok":
+            self.show_bar(1.0, moving=False)
+            self.last_folder = str(Path(payload).parent)
+            self.set_status(f"Done! Saved: {Path(payload).name}", SUCCESS)
+            self.open_btn.grid()
+        else:
+            self.show_bar(0, moving=False)
+            self.set_status(payload, ERROR)
+
+
+def run():
+    ctk.set_appearance_mode("system")      # follow Windows light/dark setting
+    ctk.set_default_color_theme("blue")
+    try:
+        cfg = load_config()
+    except ConfigError as e:
+        messagebox.showerror("Video Converter", str(e))
+        return
+    App(cfg).mainloop()
