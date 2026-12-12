@@ -164,3 +164,26 @@ def test_no_hint_for_normal_failures():
 def test_error_message_adds_hint_only_when_outdated():
     assert error_message(ConversionError("That video is private.")) == "That video is private."
     assert error_message(ConversionError("Blocked.", outdated=True)) == f"Blocked.\n{OUTDATED_HINT}"
+
+
+# ---------- Whole playlist checkbox ----------
+
+from ytconv.gui_logic import is_video_in_playlist
+
+
+@pytest.mark.parametrize("url, expected", [
+    ("https://www.youtube.com/watch?v=abc&list=PL123", True),
+    ("https://www.youtube.com/watch?list=PL123&v=abc&index=3", True),
+    ("https://youtu.be/abc?list=PL123", True),
+    ("https://music.youtube.com/watch?v=abc&list=RDAMVMabc", True),   # a Mix counts too
+    ("youtube.com/watch?v=abc&list=PL123", True),                     # pasted without https://
+    ("  https://www.youtube.com/watch?v=abc&list=PL123  ", True),
+    ("https://www.youtube.com/watch?v=abc", False),                   # just a video
+    ("https://www.youtube.com/playlist?list=PL123", False),           # always the whole playlist
+    ("https://www.youtube.com/watch?v=abc&list=", False),
+    ("https://youtu.be/?list=PL123", False),
+    ("", False),
+    ("not a link", False),
+])
+def test_is_video_in_playlist(url, expected):
+    assert is_video_in_playlist(url) is expected

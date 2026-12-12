@@ -24,6 +24,7 @@ from .gui_logic import (
     error_message,
     format_id_from_label,
     format_labels,
+    is_video_in_playlist,
     label_for,
     playlist_summary,
     quality_choices,
@@ -35,7 +36,7 @@ ERROR = "#d9534f"
 SUCCESS = "#2e9d5b"
 CANCEL_COLORS = ("#c0392b", "#962d22")   # Cancel button: normal, hover
 VERSION_COLOR = ("gray45", "gray60")     # small yt-dlp line at the bottom
-OLD_COLOR = ("#b36b00", "#f0ad4e")       # ...when yt-dlp is getting old   # Cancel button: normal, hover
+OLD_COLOR = ("#b36b00", "#f0ad4e")       # ...when yt-dlp is getting old
 
 
 class App(ctk.CTk):
@@ -49,6 +50,7 @@ class App(ctk.CTk):
         self.cancel_event = None       # set by the Cancel button, checked by the converter
         self.converting_now = False
         self.kind = None               # "audio" or "video" for the current run
+        self.checked_link = ""         # the link the playlist checkbox was last set up for
 
         self.title(cfg.get("app_name", "Video Converter By Noje"))
         icon = icon_path()
@@ -65,56 +67,65 @@ class App(ctk.CTk):
         ctk.CTkLabel(self, text="Video link").grid(row=0, column=0, sticky="w", **pad)
         self.url_entry = ctk.CTkEntry(self, placeholder_text="https://www.youtube.com/watch?v=...")
         self.url_entry.grid(row=0, column=1, sticky="ew", **pad)
+        self.url_entry.bind("<KeyRelease>", lambda _event: self.on_link_change())
         self.paste_btn = ctk.CTkButton(self, text="Paste", width=80, command=self.paste_link)
         self.paste_btn.grid(row=0, column=2, **pad)
 
-        # Row 1: format
-        ctk.CTkLabel(self, text="Format").grid(row=1, column=0, sticky="w", **pad)
+        # Row 1: "Whole playlist" (only shown for a video inside a playlist)
+        self.whole_playlist_var = ctk.BooleanVar(value=False)
+        self.playlist_check = ctk.CTkCheckBox(self, text="Convert the whole playlist, not just this video",
+                                              variable=self.whole_playlist_var)
+        self.playlist_check.grid(row=1, column=1, columnspan=2, sticky="w", padx=12, pady=(0, 6))
+        self.playlist_check.grid_remove()
+
+        # Row 2: format
+        ctk.CTkLabel(self, text="Format").grid(row=2, column=0, sticky="w", **pad)
         self.format_var = ctk.StringVar(value=label_for(cfg, cfg["default_format"]))
         self.format_menu = ctk.CTkOptionMenu(
             self, values=format_labels(cfg), variable=self.format_var, command=self.on_format_change
         )
-        self.format_menu.grid(row=1, column=1, sticky="w", **pad)
+        self.format_menu.grid(row=2, column=1, sticky="w", **pad)
 
-        # Row 2: quality (its choices depend on the format)
-        ctk.CTkLabel(self, text="Quality").grid(row=2, column=0, sticky="w", **pad)
+        # Row 3: quality (its choices depend on the format)
+        ctk.CTkLabel(self, text="Quality").grid(row=3, column=0, sticky="w", **pad)
         self.quality_var = ctk.StringVar()
         self.quality_menu = ctk.CTkOptionMenu(self, values=["-"], variable=self.quality_var)
-        self.quality_menu.grid(row=2, column=1, sticky="w", **pad)
+        self.quality_menu.grid(row=3, column=1, sticky="w", **pad)
 
-        # Row 3: output folder
-        ctk.CTkLabel(self, text="Save to").grid(row=3, column=0, sticky="w", **pad)
+        # Row 4: output folder
+        ctk.CTkLabel(self, text="Save to").grid(row=4, column=0, sticky="w", **pad)
         self.folder_var = ctk.StringVar(value=cfg["default_output_dir"])
         self.folder_entry = ctk.CTkEntry(self, textvariable=self.folder_var)
-        self.folder_entry.grid(row=3, column=1, sticky="ew", **pad)
+        self.folder_entry.grid(row=4, column=1, sticky="ew", **pad)
         self.browse_btn = ctk.CTkButton(self, text="Browse", width=80, command=self.pick_folder)
-        self.browse_btn.grid(row=3, column=2, **pad)
+        self.browse_btn.grid(row=4, column=2, **pad)
 
-        # Row 4: convert
+        # Row 5: convert
         self.convert_btn = ctk.CTkButton(self, text="Convert", height=36, command=self.on_convert_click)
-        self.convert_btn.grid(row=4, column=0, columnspan=3, sticky="ew", padx=12, pady=(12, 6))
+        self.convert_btn.grid(row=5, column=0, columnspan=3, sticky="ew", padx=12, pady=(12, 6))
         self.convert_colors = (self.convert_btn.cget("fg_color"), self.convert_btn.cget("hover_color"))
 
-        # Row 5-6: progress bar and status
+        # Row 6-7: progress bar (hidden until the first Convert) and status
         self.bar = ctk.CTkProgressBar(self, mode="determinate")
         self.bar.set(0)
-        self.bar.grid(row=5, column=0, columnspan=3, sticky="ew", **pad)
+        self.bar.grid(row=6, column=0, columnspan=3, sticky="ew", **pad)
+        self.bar.grid_remove()
         self.status = ctk.CTkLabel(self, text="Paste a link, pick a format, then press Convert.",
                                    text_color=NORMAL, wraplength=540, justify="left")
-        self.status.grid(row=6, column=0, columnspan=3, sticky="w", **pad)
+        self.status.grid(row=7, column=0, columnspan=3, sticky="w", **pad)
 
-        # Row 7: open folder (only shown after a successful conversion)
+        # Row 8: open folder (only shown after a successful conversion)
         self.open_btn = ctk.CTkButton(self, text="Open folder", width=120, command=self.open_folder)
-        self.open_btn.grid(row=7, column=0, columnspan=3, pady=(0, 12))
+        self.open_btn.grid(row=8, column=0, columnspan=3, pady=(0, 12))
         self.open_btn.grid_remove()  # hidden; grid() brings it back in the same spot
 
-        # Row 9: which yt-dlp is inside, and a warning when it's old (checked offline)
+        # Row 10: which yt-dlp is inside, and a warning when it's old (checked offline)
         version_text, is_old = version_line(ytdlp_version(), max_age_days(cfg))
         self.version_label = ctk.CTkLabel(self, text=version_text, font=ctk.CTkFont(size=11),
                                           text_color=OLD_COLOR if is_old else VERSION_COLOR,
                                           wraplength=540, justify="left")
-        self.version_label.grid(row=9, column=0, columnspan=3, sticky="w", padx=12, pady=(0, 8))
-        self.grid_rowconfigure(8, weight=1)   # empty row 8 soaks up extra space, so this stays at the bottom
+        self.version_label.grid(row=10, column=0, columnspan=3, sticky="w", padx=12, pady=(0, 8))
+        self.grid_rowconfigure(9, weight=1)   # empty row 9 soaks up extra space, so this stays at the bottom
 
         self.on_format_change(self.format_var.get())
         self.after(POLL_MS, self.poll_events)
@@ -128,6 +139,20 @@ class App(ctk.CTk):
             return  # clipboard empty or not text
         self.url_entry.delete(0, "end")
         self.url_entry.insert(0, text)
+        self.on_link_change()
+
+    def on_link_change(self):
+        """Show the 'whole playlist' checkbox only for a video inside a playlist.
+        A different link always starts unticked, so a big playlist is never grabbed by accident."""
+        link = self.url_entry.get().strip()
+        if link == self.checked_link:
+            return
+        self.checked_link = link
+        self.whole_playlist_var.set(False)
+        if is_video_in_playlist(link):
+            self.playlist_check.grid()
+        else:
+            self.playlist_check.grid_remove()
 
     def on_format_change(self, label: str):
         fmt_id = format_id_from_label(self.cfg, label)
@@ -151,8 +176,8 @@ class App(ctk.CTk):
         """Lock the inputs while working; the Convert button becomes Cancel."""
         self.running = busy
         state = "disabled" if busy else "normal"
-        for widget in (self.url_entry, self.paste_btn, self.format_menu, self.quality_menu,
-                       self.folder_entry, self.browse_btn):
+        for widget in (self.url_entry, self.paste_btn, self.playlist_check, self.format_menu,
+                       self.quality_menu, self.folder_entry, self.browse_btn):
             widget.configure(state=state)
         if busy:
             self.convert_btn.configure(text="Cancel", state="normal",
@@ -197,6 +222,8 @@ class App(ctk.CTk):
         fmt_id = format_id_from_label(self.cfg, self.format_var.get())
         quality = self.quality_var.get()
         folder = self.folder_var.get().strip() or self.cfg["default_output_dir"]
+        self.on_link_change()   # in case the link changed without a key press
+        whole_playlist = self.whole_playlist_var.get() and is_video_in_playlist(url)
 
         self.kind = self.cfg["formats"][fmt_id]["kind"]
         self.tracker = ProgressTracker(self.kind)
@@ -204,16 +231,18 @@ class App(ctk.CTk):
         self.converting_now = False
         self.open_btn.grid_remove()
         self.set_busy(True)
+        self.bar.grid()                     # first Convert: the bar appears and then stays
         self.show_bar(0, moving=True)       # moving bar while we look at the link
         self.set_status("Checking link...")
 
-        threading.Thread(target=self.worker, args=(url, fmt_id, quality, folder, self.cancel_event),
+        threading.Thread(target=self.worker,
+                         args=(url, fmt_id, quality, folder, self.cancel_event, whole_playlist),
                          daemon=True).start()
 
-    def worker(self, url, fmt_id, quality, folder, cancel_event):
+    def worker(self, url, fmt_id, quality, folder, cancel_event, whole_playlist=False):
         """Background thread: never touch widgets here, only put messages on the queue."""
         try:
-            playlist = list_playlist(url)
+            playlist = list_playlist(url, whole_playlist=whole_playlist)
             if cancel_event.is_set():
                 raise ConversionCancelled()
             if not playlist.is_playlist:

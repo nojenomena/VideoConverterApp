@@ -340,7 +340,8 @@ def test_folder_name_is_windows_safe():
 
 class VideoYDL(FakeYDL):
     """Downloads one fake video per link; links containing 'bad' fail like a private video."""
-    def extract_info(self, url, download=True):
+    def extract_info(self, url, download=True, extra_info=None):
+        VideoYDL.last_extra_info = extra_info
         if "bad" in url:
             raise DownloadError("ERROR: [youtube] bad: Private video. Sign in")
         name = url.rsplit("/", 1)[-1]
@@ -486,10 +487,123 @@ def test_list_playlist_flags_outdated_errors():
 
 def test_playlist_remembers_outdated_failures(tmp_path):
     class BotYDL(VideoYDL):
-        def extract_info(self, url, download=True):
+        def extract_info(self, url, download=True, extra_info=None):
             if "bot" in url:
                 raise DownloadError("ERROR: [youtube] x: Sign in to confirm you're not a bot")
-            return super().extract_info(url, download)
+            return super().extract_info(url, download, extra_info)
 
     assert not run_playlist(tmp_path / "a", make_playlist("a", "bad"), ydl_class=BotYDL).maybe_outdated
     assert run_playlist(tmp_path / "b", make_playlist("a", "bot"), ydl_class=BotYDL).maybe_outdated
+
+
+# ---------- Whole playlist + following yt-dlp's redirects ----------
+
+class RedirectYDL(FakeYDL):
+    """Like yt-dlp's YouTube tab extractor: answers some links with 'go look at this link instead'."""
+    seen = []
+
+    def extract_info(self, url, download=True, process=True):
+        assert download is False and process is False
+        RedirectYDL.seen.append(url)
+        whole = not self.opts["noplaylist"]
+        if url == "https://youtube.com/watch?v=A&list=PL1":
+            target = "https://youtube.com/playlist?list=PL1" if whole else "https://youtube.com/watch?v=A"
+            return {"_type": "url", "url": target}
+        if url == "https://youtube.com/watch?list=PL1":            # no video id
+            return {"_type": "url", "url": "https://youtube.com/playlist?list=PL1"}
+        if url == "https://youtube.com/playlist?list=PL1":
+            return {"_type": "playlist", "title": "Road Trip", "entries": [
+                {"_type": "url", "url": "https://youtube.com/watch?v=A", "title": "A"},
+                {"_type": "url", "url": "https://youtube.com/watch?v=B", "title": "B"}]}
+        if url == "https://youtube.com/loop1":                      # a broken redirect loop
+            return {"_type": "url", "url": "https://youtube.com/loop2"}
+        if url == "https://youtube.com/loop2":
+            return {"_type": "url", "url": "https://youtube.com/loop1"}
+        return {"title": "Song A", "id": "A"}                       # a single video
+
+
+def list_with_redirects(url, whole=False):
+    RedirectYDL.seen = []
+    return list_playlist(url, ydl_class=RedirectYDL, deno_path=None, whole_playlist=whole)
+
+
+def test_video_in_playlist_is_one_video_by_default():
+    info = list_with_redirects("https://youtube.com/watch?v=A&list=PL1")
+    assert not info.is_playlist
+    assert info.items == [PlaylistItem("https://youtube.com/watch?v=A&list=PL1", "Song A")]
+    assert FakeYDL.last_opts["noplaylist"] is True
+
+
+def test_whole_playlist_ticked_follows_to_the_playlist():
+    info = list_with_redirects("https://youtube.com/watch?v=A&list=PL1", whole=True)
+    assert info.is_playlist and info.title == "Road Trip"
+    assert [i.title for i in info.items] == ["A", "B"]
+    assert FakeYDL.last_opts["noplaylist"] is False
+
+
+def test_link_with_only_a_playlist_id_becomes_the_playlist():
+    info = list_with_redirects("https://youtube.com/watch?list=PL1")
+    assert info.is_playlist and len(info.items) == 2
+
+
+def test_redirect_loop_stops():
+    info = list_with_redirects("https://youtube.com/loop1")
+    assert not info.is_playlist
+    assert len(RedirectYDL.seen) <= 3
+
+
+# ---------- Cover art and tags (audio) ----------
+
+def pp_keys(opts):
+    return [pp["key"] for pp in opts["postprocessors"]]
+
+
+def test_mp3_gets_tags_then_cover_art(tmp_path):
+    o = opts_for("mp3", "192k", tmp_path)
+    assert pp_keys(o) == ["FFmpegExtractAudio", "FFmpegMetadata", "EmbedThumbnail"]
+    assert o["writethumbnail"] is True
+    assert o["postprocessors"][2]["already_have_thumbnail"] is False   # thumbnail file is deleted after
+
+
+@pytest.mark.parametrize("fmt_id, quality", [("m4a", "192k"), ("opus", "128k"), ("flac", "lossless")])
+def test_other_audio_formats_get_cover_art(tmp_path, fmt_id, quality):
+    assert "EmbedThumbnail" in pp_keys(opts_for(fmt_id, quality, tmp_path))
+
+
+def test_wav_gets_tags_but_no_cover_art(tmp_path):
+    o = opts_for("wav", "lossless", tmp_path)
+    assert pp_keys(o) == ["FFmpegExtractAudio", "FFmpegMetadata"]
+    assert "writethumbnail" not in o
+
+
+def test_video_is_unchanged(tmp_path):
+    o = opts_for("mp4", "720p", tmp_path)
+    assert pp_keys(o) == ["FFmpegVideoRemuxer"] and "writethumbnail" not in o
+
+
+def test_config_can_turn_cover_art_and_tags_off(tmp_path):
+    cfg = dict(CFG, audio_cover_art=False, audio_tags=False)
+    o = build_ydl_options("mp3", "192k", cfg, tmp_path, FFMPEG)
+    assert pp_keys(o) == ["FFmpegExtractAudio"] and "writethumbnail" not in o
+
+
+def test_single_video_gets_no_album(tmp_path):
+    class RecordingYDL(FakeYDL):
+        def extract_info(self, url, download=True, **kw):
+            RecordingYDL.kw = kw
+            return super().extract_info(url, download)
+    run(tmp_path, ydl_class=RecordingYDL)
+    assert RecordingYDL.kw == {}
+
+
+def test_playlist_name_becomes_the_album(tmp_path):
+    run_playlist(tmp_path, make_playlist("a", title="Road Trip"))
+    assert VideoYDL.last_extra_info == {"album": "Road Trip"}
+
+
+def test_cancel_also_deletes_the_thumbnail(tmp_path):
+    base = tmp_path / "Song.webm"
+    for name in ("Song.webm.part", "Song.webp", "Song.jpg"):
+        (tmp_path / name).write_text("x")
+    cleanup_partial_files({str(base)}, set(), "mp3")
+    assert list(tmp_path.iterdir()) == []

@@ -46,12 +46,22 @@ ProgressCallback = Callable[[Progress], None]
 
 # ---------- yt-dlp options ----------
 
-def _audio_options(fmt_id: str, quality: str) -> dict:
+COVER_ART_FORMATS = {"mp3", "m4a", "opus", "flac"}   # what yt-dlp can embed a picture into (not wav)
+
+
+def _audio_options(fmt_id: str, quality: str, cover_art: bool = True, tags: bool = True) -> dict:
     extract = {"key": "FFmpegExtractAudio", "preferredcodec": fmt_id}
     if quality != LOSSLESS:
         # yt-dlp wants a plain number in kbps: "192k" -> "192"
         extract["preferredquality"] = quality.lower().rstrip("k")
-    return {"format": "bestaudio/best", "postprocessors": [extract]}
+    opts = {"format": "bestaudio/best", "postprocessors": [extract]}
+    # Same order yt-dlp itself uses for --embed-metadata --embed-thumbnail.
+    if tags:
+        opts["postprocessors"].append({"key": "FFmpegMetadata", "add_metadata": True, "add_chapters": True})
+    if cover_art and fmt_id in COVER_ART_FORMATS:
+        opts["writethumbnail"] = True   # full 16:9 thumbnail; deleted again once it's embedded
+        opts["postprocessors"].append({"key": "EmbedThumbnail", "already_have_thumbnail": False})
+    return opts
 
 
 def _video_format_selector(fmt_id: str, quality: str) -> str:
@@ -98,7 +108,8 @@ def build_ydl_options(fmt_id: str, quality: str, cfg: dict, output_dir: Path,
         # Tell yt-dlp exactly which Deno to use (the bundled one inside the .exe).
         opts["js_runtimes"] = {"deno": {"path": str(deno_path)}}
     if fmt["kind"] == "audio":
-        opts.update(_audio_options(fmt_id, quality))
+        opts.update(_audio_options(fmt_id, quality, cover_art=cfg.get("audio_cover_art", True),
+                                   tags=cfg.get("audio_tags", True)))
     else:
         opts.update(_video_options(fmt_id, quality))
     return opts
@@ -188,6 +199,9 @@ def _leftovers(path: str, fmt_id: str) -> Set[Path]:
         p.with_name(p.name + ".ytdl"),        # yt-dlp resume info
         p.with_suffix("." + fmt_id),           # converted / merged output
         p.with_name(p.stem + ".temp" + p.suffix),  # FFmpeg temp file
+        p.with_suffix(".webp"),                # thumbnail for the cover art
+        p.with_suffix(".jpg"),
+        p.with_suffix(".png"),
     }
 
 
@@ -256,8 +270,11 @@ def convert(url: str, fmt_id: str, quality: str, output_dir,
             on_progress: Optional[ProgressCallback] = None,
             cfg: Optional[dict] = None, ffmpeg_dir: Optional[Path] = None,
             ydl_class=None, deno_path=AUTO,
-            cancel_event: Optional[threading.Event] = None) -> Path:
+            cancel_event: Optional[threading.Event] = None,
+            album: Optional[str] = None) -> Path:
     """Download `url` and convert it to `fmt_id` at `quality`. Returns the finished file's path.
+
+    `album`: used as the album tag when the video doesn't have one of its own (playlists).
 
     Raises ConversionError with a user-friendly message on any expected failure,
     or ConversionCancelled if `cancel_event` is set while it works.
@@ -287,7 +304,9 @@ def convert(url: str, fmt_id: str, quality: str, output_dir,
     emit(Progress("downloading", 0.0, "Starting..."))
     try:
         with ydl_class(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+            # extra_info only fills in what's missing, so a real album from YouTube Music wins
+            extra = {"extra_info": {"album": album}} if album else {}
+            info = ydl.extract_info(url, download=True, **extra)
             final = _final_path(info, ydl, fmt_id)
     except ConversionCancelled:
         cleanup_partial_files(downloaded, produced, fmt_id, keep=already_there)
@@ -324,9 +343,14 @@ class PlaylistResult:
     maybe_outdated: bool = False   # a failure looked like yt-dlp needs updating
 
 
-def list_playlist(url: str, ydl_class=None, deno_path=AUTO) -> PlaylistInfo:
+MAX_REDIRECTS = 3
+
+
+def list_playlist(url: str, ydl_class=None, deno_path=AUTO, whole_playlist: bool = False) -> PlaylistInfo:
     """Find out whether `url` is a playlist and, if so, which videos it has.
-    Nothing is downloaded. A single-video link gives is_playlist=False."""
+    Nothing is downloaded. A single-video link gives is_playlist=False.
+
+    whole_playlist=True: for a video inside a playlist (watch?v=X&list=Y), take the playlist."""
     url = (url or "").strip()
     if not url:
         raise ConversionError("Paste a video link first.")
@@ -336,7 +360,7 @@ def list_playlist(url: str, ydl_class=None, deno_path=AUTO) -> PlaylistInfo:
     from yt_dlp.utils import DownloadError
 
     opts = {
-        "noplaylist": True,   # watch?v=X&list=Y stays one video
+        "noplaylist": not whole_playlist,   # watch?v=X&list=Y: one video unless asked for all
         "quiet": True,
         "no_warnings": True,
     }
@@ -346,6 +370,15 @@ def list_playlist(url: str, ydl_class=None, deno_path=AUTO) -> PlaylistInfo:
         with ydl_class(opts) as ydl:
             # process=False: just read the list, don't look up every video in it
             info = ydl.extract_info(url, download=False, process=False)
+            # yt-dlp often answers "look at this other link instead" (e.g. watch?v=X&list=Y
+            # -> playlist?list=Y). Follow that, or a playlist would look like one video.
+            seen = {url}
+            for _ in range(MAX_REDIRECTS):
+                target = (info or {}).get("url")
+                if (info or {}).get("_type") not in ("url", "url_transparent") or not target or target in seen:
+                    break
+                seen.add(target)
+                info = ydl.extract_info(target, download=False, process=False)
     except DownloadError as e:
         raise ConversionError(friendly_error(str(e)), outdated=looks_outdated(str(e)))
 
@@ -405,7 +438,7 @@ def convert_playlist(playlist: PlaylistInfo, fmt_id: str, quality: str, output_d
         try:
             path = convert(item.url, fmt_id, quality, folder, on_progress=tagged, cfg=cfg,
                            ffmpeg_dir=ffmpeg_dir, ydl_class=ydl_class, deno_path=deno_path,
-                           cancel_event=cancel_event)
+                           cancel_event=cancel_event, album=playlist.title)
             result.saved.append(path)
         except ConversionCancelled:
             result.cancelled = True

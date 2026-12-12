@@ -1,5 +1,6 @@
 """The window's logic, kept free of widgets so it can be unit-tested."""
 from typing import List, Tuple
+from urllib.parse import parse_qs, urlparse
 
 from .converter import ConversionError, PlaylistResult, Progress
 from .ytdlp_info import OUTDATED_HINT
@@ -124,3 +125,25 @@ def playlist_summary(result: PlaylistResult) -> Tuple[str, bool]:
 def error_message(e: ConversionError) -> str:
     """The error text for the window, plus the update hint when it looks like an old yt-dlp."""
     return f"{e}\n{OUTDATED_HINT}" if getattr(e, "outdated", False) else str(e)
+
+
+def is_video_in_playlist(url: str) -> bool:
+    """True for a link to one video that also names a playlist, e.g.
+    youtube.com/watch?v=abc&list=PL123 or youtu.be/abc?list=PL123.
+    (A plain playlist?list= link is always a whole playlist, so it's False here.)"""
+    text = (url or "").strip()
+    if not text:
+        return False
+    if "://" not in text:
+        text = "https://" + text          # people often paste without https://
+    try:
+        parts = urlparse(text)
+    except ValueError:
+        return False
+    query = parse_qs(parts.query)
+    if not query.get("list", [""])[0].strip():
+        return False
+    if query.get("v", [""])[0].strip():
+        return True
+    host = (parts.hostname or "").lower()
+    return host in ("youtu.be", "www.youtu.be") and bool(parts.path.strip("/"))

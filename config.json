@@ -3,6 +3,8 @@
   "default_output_dir": "~/Downloads",
   "default_format": "mp3",
   "ytdlp_max_age_days": 60,
+  "audio_cover_art": true,
+  "audio_tags": true,
   "formats": {
     "mp3":  { "label": "MP3 (audio)",  "kind": "audio", "qualities": ["320k", "256k", "192k", "128k"], "default_quality": "192k" },
     "m4a":  { "label": "M4A (audio)",  "kind": "audio", "qualities": ["256k", "192k", "128k"],         "default_quality": "192k" },
